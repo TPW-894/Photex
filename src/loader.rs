@@ -1,6 +1,6 @@
 use crate::config::SortMode;
 use eframe::egui::ColorImage;
-use image::{ColorType, DynamicImage, ImageFormat, ImageReader};
+use image::{AnimationDecoder, ColorType, DynamicImage, ImageFormat, ImageReader};
 use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 pub const SUPPORTED_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "gif", "tga", "dds", "exr", "hdr", "tif", "tiff", "heic",
-    "heif",
+    "heif", "ico",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,22 +37,39 @@ impl ChannelMask {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Static,
+    AnimatedGif,
+    Ico,
+}
+
 #[derive(Clone)]
-pub struct LoadedImage {
-    pub path: PathBuf,
-    pub file_name: String,
-    pub extension: String,
+pub struct ImageFrame {
     pub width: u32,
     pub height: u32,
+    pub rgba: Vec<u8>,
+    pub delay_ms: u32,
+    pub sub_info: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct LoadedImage {
+    pub path: Option<PathBuf>,
+    pub file_name: String,
+    pub extension: String,
     pub bit_depth: u8,
     pub dpi: Option<u32>,
     pub file_size: u64,
-    pub rgba: Vec<u8>,
+    pub kind: MediaKind,
+    pub frames: Vec<ImageFrame>,
 }
 
 enum MagicHint {
     Dds,
     Heic,
+    Ico,
+    Gif,
     Other,
 }
 
@@ -66,6 +83,12 @@ fn sniff_magic_hint(path: &Path) -> MagicHint {
     };
     if n >= 4 && &head[0..4] == b"DDS " {
         return MagicHint::Dds;
+    }
+    if n >= 4 && head[0..4] == [0x00, 0x00, 0x01, 0x00] {
+        return MagicHint::Ico;
+    }
+    if n >= 6 && (&head[0..6] == b"GIF87a" || &head[0..6] == b"GIF89a") {
+        return MagicHint::Gif;
     }
     if n >= 12 && &head[4..8] == b"ftyp" {
         let brand = &head[8..12];
@@ -91,11 +114,32 @@ fn format_display_name(fmt: ImageFormat) -> &'static str {
         ImageFormat::Bmp => "BMP",
         ImageFormat::Hdr => "HDR",
         ImageFormat::OpenExr => "EXR",
+        ImageFormat::Ico => "ICO",
         _ => "IMG",
     }
 }
 
 impl LoadedImage {
+    pub fn from_clipboard_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        let file_size = rgba.len() as u64;
+        Self {
+            path: None,
+            file_name: "クリップボード画像".to_string(),
+            extension: "CLIP".to_string(),
+            bit_depth: 8,
+            dpi: None,
+            file_size,
+            kind: MediaKind::Static,
+            frames: vec![ImageFrame {
+                width,
+                height,
+                rgba,
+                delay_ms: 0,
+                sub_info: None,
+            }],
+        }
+    }
+
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let meta = fs::metadata(path).map_err(|e| format!("ファイル情報の取得に失敗しました: {e}"))?;
         let file_size = meta.len();
@@ -110,14 +154,75 @@ impl LoadedImage {
             .unwrap_or("")
             .to_ascii_uppercase();
 
-        let (format_name, width, height, bit_depth, dpi, rgba) = match sniff_magic_hint(path) {
+        match sniff_magic_hint(path) {
             MagicHint::Dds => {
                 let (w, h, b, data) = load_dds(path)?;
-                ("DDS".to_string(), w, h, b, None, data)
+                Ok(Self {
+                    path: Some(path.to_path_buf()),
+                    file_name,
+                    extension: "DDS".to_string(),
+                    bit_depth: b,
+                    dpi: None,
+                    file_size,
+                    kind: MediaKind::Static,
+                    frames: vec![ImageFrame {
+                        width: w,
+                        height: h,
+                        rgba: data,
+                        delay_ms: 0,
+                        sub_info: None,
+                    }],
+                })
             }
             MagicHint::Heic => {
                 let (w, h, b, dpi, data) = load_heic(path)?;
-                ("HEIC".to_string(), w, h, b, dpi, data)
+                Ok(Self {
+                    path: Some(path.to_path_buf()),
+                    file_name,
+                    extension: "HEIC".to_string(),
+                    bit_depth: b,
+                    dpi,
+                    file_size,
+                    kind: MediaKind::Static,
+                    frames: vec![ImageFrame {
+                        width: w,
+                        height: h,
+                        rgba: data,
+                        delay_ms: 0,
+                        sub_info: None,
+                    }],
+                })
+            }
+            MagicHint::Ico => {
+                let frames = load_ico_entries(path)?;
+                Ok(Self {
+                    path: Some(path.to_path_buf()),
+                    file_name,
+                    extension: "ICO".to_string(),
+                    bit_depth: 8,
+                    dpi: None,
+                    file_size,
+                    kind: MediaKind::Ico,
+                    frames,
+                })
+            }
+            MagicHint::Gif => {
+                let frames = load_gif_frames(path)?;
+                let kind = if frames.len() > 1 {
+                    MediaKind::AnimatedGif
+                } else {
+                    MediaKind::Static
+                };
+                Ok(Self {
+                    path: Some(path.to_path_buf()),
+                    file_name,
+                    extension: "GIF".to_string(),
+                    bit_depth: 8,
+                    dpi: None,
+                    file_size,
+                    kind,
+                    frames,
+                })
             }
             MagicHint::Other => {
                 let reader = ImageReader::open(path)
@@ -132,15 +237,20 @@ impl LoadedImage {
                     {
                         let (w, h, b, dpi, data) = load_heic(path)?;
                         return Ok(Self {
-                            path: path.to_path_buf(),
+                            path: Some(path.to_path_buf()),
                             file_name,
                             extension: "HEIC".to_string(),
-                            width: w,
-                            height: h,
                             bit_depth: b,
                             dpi,
                             file_size,
-                            rgba: data,
+                            kind: MediaKind::Static,
+                            frames: vec![ImageFrame {
+                                width: w,
+                                height: h,
+                                rgba: data,
+                                delay_ms: 0,
+                                sub_info: None,
+                            }],
                         });
                     }
                     let ext_note = if fallback_ext.is_empty() {
@@ -166,29 +276,47 @@ impl LoadedImage {
                 let is_hdr = matches!(fmt, ImageFormat::Hdr);
                 let rgba_img = convert_to_rgba8(dyn_img, is_hdr);
                 let (w, h) = rgba_img.dimensions();
-                (fmt_label, w, h, bit_depth, dpi, rgba_img.into_raw())
-            }
-        };
 
-        Ok(Self {
-            path: path.to_path_buf(),
-            file_name,
-            extension: if format_name.is_empty() {
-                fallback_ext
-            } else {
-                format_name
-            },
-            width,
-            height,
-            bit_depth,
-            dpi,
-            file_size,
-            rgba,
-        })
+                Ok(Self {
+                    path: Some(path.to_path_buf()),
+                    file_name,
+                    extension: if fmt_label.is_empty() {
+                        fallback_ext
+                    } else {
+                        fmt_label
+                    },
+                    bit_depth,
+                    dpi,
+                    file_size,
+                    kind: MediaKind::Static,
+                    frames: vec![ImageFrame {
+                        width: w,
+                        height: h,
+                        rgba: rgba_img.into_raw(),
+                        delay_ms: 0,
+                        sub_info: None,
+                    }],
+                })
+            }
+        }
     }
 
-    pub fn to_color_image(&self, mask: ChannelMask) -> ColorImage {
-        let pixel_count = (self.width as usize) * (self.height as usize);
+    pub fn frame(&self, idx: usize) -> &ImageFrame {
+        let i = idx.min(self.frames.len().saturating_sub(1));
+        &self.frames[i]
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn has_media_bar(&self) -> bool {
+        matches!(self.kind, MediaKind::AnimatedGif | MediaKind::Ico)
+    }
+
+    pub fn to_color_image(&self, frame_idx: usize, mask: ChannelMask) -> ColorImage {
+        let f = self.frame(frame_idx);
+        let pixel_count = (f.width as usize) * (f.height as usize);
         let mut out = vec![0u8; pixel_count * 4];
         let active = mask.active_count();
 
@@ -202,7 +330,7 @@ impl LoadedImage {
             } else {
                 3
             };
-            for (src, dst) in self.rgba.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            for (src, dst) in f.rgba.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
                 let v = src[ch];
                 dst[0] = v;
                 dst[1] = v;
@@ -214,7 +342,7 @@ impl LoadedImage {
                 dst[3] = 255;
             }
         } else {
-            for (src, dst) in self.rgba.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            for (src, dst) in f.rgba.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
                 dst[0] = if mask.r { src[0] } else { 0 };
                 dst[1] = if mask.g { src[1] } else { 0 };
                 dst[2] = if mask.b { src[2] } else { 0 };
@@ -222,25 +350,141 @@ impl LoadedImage {
             }
         }
 
-        ColorImage::from_rgba_unmultiplied([self.width as usize, self.height as usize], &out)
+        ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &out)
     }
 
-    pub fn crop_rgba(&self, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+    pub fn crop_rgba(&self, frame_idx: usize, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+        let f = self.frame(frame_idx);
         let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-        let src_stride = (self.width as usize) * 4;
+        let src_stride = (f.width as usize) * 4;
         let dst_stride = (w as usize) * 4;
         for row in 0..h as usize {
             let src_off = ((y as usize) + row) * src_stride + (x as usize) * 4;
             let dst_off = row * dst_stride;
             buf[dst_off..dst_off + dst_stride]
-                .copy_from_slice(&self.rgba[src_off..src_off + dst_stride]);
+                .copy_from_slice(&f.rgba[src_off..src_off + dst_stride]);
         }
         buf
     }
 
-    pub fn formatted_size(&self) -> String {
-        format_bytes(self.file_size)
+    pub fn formatted_size(&self, spaced: bool) -> String {
+        format_bytes(self.file_size, spaced)
     }
+}
+
+fn load_gif_frames(path: &Path) -> Result<Vec<ImageFrame>, String> {
+    let file = File::open(path).map_err(|e| format!("GIFを開けません: {e}"))?;
+    let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(file))
+        .map_err(|e| format!("GIF解析失敗: {e}"))?;
+    let raw_frames = decoder
+        .into_frames()
+        .collect_frames()
+        .map_err(|e| format!("GIFフレーム取得失敗: {e}"))?;
+
+    if raw_frames.is_empty() {
+        return Err("GIFにフレームが含まれていません".to_string());
+    }
+
+    let mut out = Vec::with_capacity(raw_frames.len());
+    for fr in raw_frames {
+        let (num, den) = fr.delay().numer_denom_ms();
+        let delay_ms = if den == 0 {
+            100
+        } else {
+            ((num as f32) / (den as f32)).round().max(20.0) as u32
+        };
+        let buf = fr.into_buffer();
+        let (w, h) = buf.dimensions();
+        out.push(ImageFrame {
+            width: w,
+            height: h,
+            rgba: buf.into_raw(),
+            delay_ms,
+            sub_info: None,
+        });
+    }
+    Ok(out)
+}
+
+/// ICOファイル内の全エントリを個別デコードして取得
+fn load_ico_entries(path: &Path) -> Result<Vec<ImageFrame>, String> {
+    let data = fs::read(path).map_err(|e| format!("ICO読み込み失敗: {e}"))?;
+    if data.len() < 6 {
+        return Err("不正なICOファイルです".to_string());
+    }
+    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+    if count == 0 || data.len() < 6 + count * 16 {
+        return Err("ICOエントリが不正です".to_string());
+    }
+
+    let mut frames = Vec::new();
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let bpp_entry = u16::from_le_bytes([data[base + 6], data[base + 7]]);
+        let size = u32::from_le_bytes([
+            data[base + 8],
+            data[base + 9],
+            data[base + 10],
+            data[base + 11],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            data[base + 12],
+            data[base + 13],
+            data[base + 14],
+            data[base + 15],
+        ]) as usize;
+
+        if offset + size > data.len() || size == 0 {
+            continue;
+        }
+        let payload = &data[offset..offset + size];
+        let is_png = payload.len() >= 8 && &payload[0..8] == b"\x89PNG\r\n\x1a\n";
+
+        let decoded = if is_png {
+            image::load_from_memory_with_format(payload, ImageFormat::Png)
+        } else {
+            // 単一エントリのICOをメモリ上で組み立ててデコード
+            let mut single = Vec::with_capacity(6 + 16 + size);
+            single.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01, 0x00]);
+            single.extend_from_slice(&data[base..base + 12]);
+            single.extend_from_slice(&22u32.to_le_bytes());
+            single.extend_from_slice(payload);
+            image::load_from_memory_with_format(&single, ImageFormat::Ico)
+        };
+
+        if let Ok(img) = decoded {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let codec_str = if is_png { "PNG" } else { "BMP" };
+            let bpp = if !is_png && payload.len() >= 16 {
+                let dib_bpp = u16::from_le_bytes([payload[14], payload[15]]);
+                if dib_bpp > 0 { dib_bpp } else { bpp_entry }
+            } else if is_png {
+                if bpp_entry > 0 { bpp_entry } else { 32 }
+            } else {
+                bpp_entry
+            };
+
+            let sub_info = if bpp > 0 {
+                format!("{w}×{h} · {codec_str} · {bpp}bit")
+            } else {
+                format!("{w}×{h} · {codec_str}")
+            };
+
+            frames.push(ImageFrame {
+                width: w,
+                height: h,
+                rgba: rgba.into_raw(),
+                delay_ms: 0,
+                sub_info: Some(sub_info),
+            });
+        }
+    }
+
+    if frames.is_empty() {
+        return Err("ICO内の画像をデコードできませんでした".to_string());
+    }
+    Ok(frames)
 }
 
 #[cfg(target_os = "windows")]
@@ -321,7 +565,6 @@ fn load_heic(_path: &Path) -> Result<(u32, u32, u8, Option<u32>, Vec<u8>), Strin
     Err("HEICはWindows環境でのみ対応しています".to_string())
 }
 
-/// 各フォーマットからDPIを抽出（シーク対応・XMP/EXIF/pHYs/JFIF/TIFF IFD対応）
 fn extract_dpi(path: &Path, fmt_label: &str) -> Option<u32> {
     let f = File::open(path).ok()?;
     let mut r = BufReader::new(f);
@@ -594,7 +837,6 @@ fn parse_webp_dpi<R: Read + Seek>(r: &mut R) -> Option<u32> {
     None
 }
 
-/// XMP文字列から tiff:XResolution / tiff:ResolutionUnit を抽出
 fn parse_xmp_dpi(data: &[u8]) -> Option<u32> {
     let text = String::from_utf8_lossy(data);
     let idx = text.find("tiff:XResolution")?;
@@ -712,19 +954,20 @@ fn linear_to_srgb_u8(v: f32) -> u8 {
     (s.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-pub fn format_bytes(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64, spaced: bool) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
+    let sp = if spaced { " " } else { "" };
     let b = bytes as f64;
     if b >= GB {
-        format!("{:.2} GB", b / GB)
+        format!("{:.2}{sp}GB", b / GB)
     } else if b >= MB {
-        format!("{:.2} MB", b / MB)
+        format!("{:.2}{sp}MB", b / MB)
     } else if b >= KB {
-        format!("{:.1} KB", b / KB)
+        format!("{:.1}{sp}KB", b / KB)
     } else {
-        format!("{bytes} B")
+        format!("{bytes}{sp}B")
     }
 }
 

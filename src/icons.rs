@@ -13,8 +13,10 @@ pub const ACTIVE_BORDER: Color32 = Color32::from_rgb(0x7e, 0x7e, 0x7e);
 pub const TEXT: Color32 = Color32::from_rgb(0xd8, 0xd8, 0xd8);
 pub const INFO_TEXT: Color32 = Color32::from_rgb(0xa8, 0xa8, 0xa8);
 pub const SUB: Color32 = Color32::from_rgb(0x88, 0x88, 0x88);
-pub const CHECKER_A: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
-pub const CHECKER_B: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
+pub const CHECKER_DARK_A: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
+pub const CHECKER_DARK_B: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
+pub const CHECKER_LIGHT_A: Color32 = Color32::from_rgb(0xe0, 0xe0, 0xe0);
+pub const CHECKER_LIGHT_B: Color32 = Color32::from_rgb(0xf2, 0xf2, 0xf2);
 pub const ACCENT_SKY: Color32 = Color32::from_rgb(0x4c, 0xc2, 0xff);
 
 pub fn apply_photex_style(ctx: &egui::Context) {
@@ -82,6 +84,8 @@ pub enum Icon {
     BgChecker,
     FilterLinear,
     FilterNearest,
+    TargetLeft,
+    TargetRight,
     RotateCcw,
     RotateCw,
     RotateReset,
@@ -96,6 +100,8 @@ pub enum Icon {
     Swap,
     Save,
     Close,
+    Play,
+    Pause,
     WinMinimize,
     WinMaximize,
     WinRestore,
@@ -130,7 +136,6 @@ pub fn icon_btn_enabled(
     icon_btn_inner(ui, icon, active, enabled, Sense::click(), tooltip)
 }
 
-/// 長押し操作用（ドラッグ閾値で途切れないよう click_and_drag を使用）
 pub fn icon_btn_holdable(
     ui: &mut Ui,
     icon: Icon,
@@ -139,6 +144,36 @@ pub fn icon_btn_holdable(
     tooltip: &str,
 ) -> Response {
     icon_btn_inner(ui, icon, active, enabled, Sense::click_and_drag(), tooltip)
+}
+
+pub fn small_icon_btn(ui: &mut Ui, icon: Icon, enabled: bool, tooltip: &str) -> Response {
+    let size = Vec2::splat(22.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let bg = if !enabled {
+        PANEL
+    } else if response.hovered() {
+        Color32::from_rgb(0x2c, 0x2c, 0x2c)
+    } else {
+        PANEL2
+    };
+    let border = if !enabled {
+        LINE
+    } else if response.hovered() {
+        Color32::from_rgb(0x6e, 0x6e, 0x6e)
+    } else {
+        LINE2
+    };
+    let fg = if !enabled {
+        Color32::from_rgb(0x52, 0x52, 0x52)
+    } else {
+        TEXT
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::ZERO, bg);
+    p.rect_stroke(rect, Rounding::ZERO, Stroke::new(1.0_f32, border));
+    draw_icon(p, rect.shrink(4.5), icon, fg, bg);
+    photex_tooltip(response, tooltip)
 }
 
 fn icon_btn_inner(
@@ -270,7 +305,7 @@ pub fn action_btn(ui: &mut Ui, label: &str, accent: bool) -> Response {
     p.rect_filled(rect, Rounding::ZERO, bg);
     p.rect_stroke(rect, Rounding::ZERO, Stroke::new(1.0_f32, border));
     p.text(
-        rect.center(),
+        Pos2::new(rect.center().x, rect.center().y - 0.5),
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::monospace(11.0),
@@ -279,11 +314,11 @@ pub fn action_btn(ui: &mut Ui, label: &str, accent: bool) -> Response {
     response
 }
 
-/// コンテキストメニューの1行（左: 機能名 / 右: ショートカット表記）
+/// コンテキストメニューの1行（幅約3/4にコンパクト化＋日本語位置微調整）
 pub fn ctx_menu_item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
-    let width = ui.available_width().max(220.0);
+    let width = ui.available_width().max(176.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 23.0), sense);
 
     if enabled && resp.hovered() {
         ui.painter().rect_filled(rect, Rounding::ZERO, ACTIVE_BG);
@@ -301,18 +336,18 @@ pub fn ctx_menu_item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) ->
     };
 
     ui.painter().text(
-        Pos2::new(rect.left() + 8.0, rect.center().y),
+        Pos2::new(rect.left() + 7.0, rect.center().y - 1.0),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(11.5),
+        egui::FontId::proportional(11.0),
         fg,
     );
     if !shortcut.is_empty() {
         ui.painter().text(
-            Pos2::new(rect.right() - 8.0, rect.center().y),
+            Pos2::new(rect.right() - 7.0, rect.center().y - 0.5),
             egui::Align2::RIGHT_CENTER,
             shortcut,
-            egui::FontId::monospace(10.5),
+            egui::FontId::monospace(10.0),
             sc_fg,
         );
     }
@@ -326,8 +361,8 @@ pub fn ctx_menu_item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) ->
 }
 
 pub fn ctx_menu_sep(ui: &mut Ui) {
-    let width = ui.available_width().max(220.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 7.0), Sense::hover());
+    let width = ui.available_width().max(176.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
     let y = rect.center().y.round() + 0.5;
     ui.painter().line_segment(
         [Pos2::new(rect.left() + 4.0, y), Pos2::new(rect.right() - 4.0, y)],
@@ -335,16 +370,21 @@ pub fn ctx_menu_sep(ui: &mut Ui) {
     );
 }
 
+/// 拡大率スライダ（左右5pxの余白を設けてツマミが隣ボタンと接しないように調整）
 pub fn sharp_zoom_slider(ui: &mut Ui, zoom: &mut f32, width: f32) -> bool {
     let min_log = 0.05_f32.ln();
     let max_log = 32.0_f32.ln();
 
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click_and_drag());
-    let mut changed = false;
+    let pad = 6.0;
+    let track_l = rect.left() + pad;
+    let track_r = (rect.right() - pad).max(track_l + 1.0);
+    let track_w = track_r - track_l;
 
+    let mut changed = false;
     if response.dragged() || response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
-            let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let t = ((pos.x - track_l) / track_w).clamp(0.0, 1.0);
             *zoom = (min_log + t * (max_log - min_log)).exp();
             changed = true;
         }
@@ -354,11 +394,51 @@ pub fn sharp_zoom_slider(ui: &mut Ui, zoom: &mut f32, width: f32) -> bool {
     let p = ui.painter();
     let cy = rect.center().y.round() + 0.5;
     p.line_segment(
-        [Pos2::new(rect.left(), cy), Pos2::new(rect.right(), cy)],
+        [Pos2::new(track_l, cy), Pos2::new(track_r, cy)],
         Stroke::new(1.0_f32, LINE2),
     );
-    let thumb_x = rect.left() + t * rect.width();
+    let thumb_x = track_l + t * track_w;
     let thumb = Rect::from_center_size(Pos2::new(thumb_x, cy), Vec2::splat(9.0));
+    p.rect_filled(thumb, Rounding::ZERO, PANEL);
+    p.rect_stroke(thumb, Rounding::ZERO, Stroke::new(1.0_f32, TEXT));
+
+    changed
+}
+
+/// フレーム / ICO インデックス用スライダ
+pub fn sharp_index_slider(ui: &mut Ui, index: &mut usize, count: usize, width: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click_and_drag());
+    let pad = 6.0;
+    let track_l = rect.left() + pad;
+    let track_r = (rect.right() - pad).max(track_l + 1.0);
+    let track_w = track_r - track_l;
+    let max_idx = count.saturating_sub(1);
+
+    let mut changed = false;
+    if max_idx > 0 && (response.dragged() || response.clicked()) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let t = ((pos.x - track_l) / track_w).clamp(0.0, 1.0);
+            let next = (t * max_idx as f32).round() as usize;
+            if next != *index {
+                *index = next;
+                changed = true;
+            }
+        }
+    }
+
+    let t = if max_idx == 0 {
+        0.0
+    } else {
+        (*index as f32 / max_idx as f32).clamp(0.0, 1.0)
+    };
+    let p = ui.painter();
+    let cy = rect.center().y.round() + 0.5;
+    p.line_segment(
+        [Pos2::new(track_l, cy), Pos2::new(track_r, cy)],
+        Stroke::new(1.0_f32, LINE2),
+    );
+    let thumb_x = track_l + t * track_w;
+    let thumb = Rect::from_center_size(Pos2::new(thumb_x, cy), Vec2::splat(8.0));
     p.rect_filled(thumb, Rounding::ZERO, PANEL);
     p.rect_stroke(thumb, Rounding::ZERO, Stroke::new(1.0_f32, TEXT));
 
@@ -420,6 +500,30 @@ fn draw_icon(p: &Painter, r: Rect, icon: Icon, c: Color32, bg: Color32) {
             p.rect_stroke(Rect::from_min_max(pt(0.05, 0.15), pt(0.95, 0.85)), Rounding::ZERO, s);
             p.line_segment([pt(0.50, 0.15), pt(0.50, 0.85)], s);
         }
+        Icon::TargetLeft => {
+            let outer = Rect::from_min_max(pt(0.02, 0.12), pt(0.98, 0.88));
+            p.rect_stroke(outer, Rounding::ZERO, Stroke::new(1.1_f32, c));
+            p.line_segment([pt(0.50, 0.12), pt(0.50, 0.88)], Stroke::new(1.0_f32, c));
+            p.text(
+                pt(0.26, 0.51),
+                egui::Align2::CENTER_CENTER,
+                "1",
+                egui::FontId::monospace(8.5),
+                c,
+            );
+        }
+        Icon::TargetRight => {
+            let outer = Rect::from_min_max(pt(0.02, 0.12), pt(0.98, 0.88));
+            p.rect_stroke(outer, Rounding::ZERO, Stroke::new(1.1_f32, c));
+            p.line_segment([pt(0.50, 0.12), pt(0.50, 0.88)], Stroke::new(1.0_f32, c));
+            p.text(
+                pt(0.74, 0.51),
+                egui::Align2::CENTER_CENTER,
+                "2",
+                egui::FontId::monospace(8.5),
+                c,
+            );
+        }
         Icon::Prev => {
             p.line_segment([pt(0.68, 0.15), pt(0.28, 0.50)], s);
             p.line_segment([pt(0.28, 0.50), pt(0.68, 0.85)], s);
@@ -440,12 +544,12 @@ fn draw_icon(p: &Painter, r: Rect, icon: Icon, c: Color32, bg: Color32) {
         }
         Icon::BgBlack => {
             let box_r = Rect::from_min_max(pt(0.12, 0.12), pt(0.88, 0.88));
-            p.rect_filled(box_r, Rounding::ZERO, Color32::from_rgb(0x0c, 0x0c, 0x0c));
+            p.rect_filled(box_r, Rounding::ZERO, Color32::BLACK);
             p.rect_stroke(box_r, Rounding::ZERO, s);
         }
         Icon::BgWhite => {
             let box_r = Rect::from_min_max(pt(0.12, 0.12), pt(0.88, 0.88));
-            p.rect_filled(box_r, Rounding::ZERO, Color32::from_rgb(0xe8, 0xe8, 0xe8));
+            p.rect_filled(box_r, Rounding::ZERO, Color32::from_rgb(0xf2, 0xf2, 0xf2));
             p.rect_stroke(box_r, Rounding::ZERO, s);
         }
         Icon::BgChecker => {
@@ -568,6 +672,17 @@ fn draw_icon(p: &Painter, r: Rect, icon: Icon, c: Color32, bg: Color32) {
         Icon::Close => {
             p.line_segment([pt(0.14, 0.14), pt(0.86, 0.86)], s);
             p.line_segment([pt(0.86, 0.14), pt(0.14, 0.86)], s);
+        }
+        Icon::Play => {
+            p.add(egui::Shape::convex_polygon(
+                vec![pt(0.22, 0.12), pt(0.86, 0.50), pt(0.22, 0.88)],
+                c,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Pause => {
+            p.rect_filled(Rect::from_min_max(pt(0.18, 0.14), pt(0.40, 0.86)), Rounding::ZERO, c);
+            p.rect_filled(Rect::from_min_max(pt(0.60, 0.14), pt(0.82, 0.86)), Rounding::ZERO, c);
         }
         Icon::WinMinimize => {
             p.line_segment([pt(0.08, 0.52), pt(0.92, 0.52)], s);

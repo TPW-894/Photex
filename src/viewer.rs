@@ -1,5 +1,7 @@
-use crate::config::BackgroundMode;
-use crate::icons::{ACCENT_SKY, CHECKER_A, CHECKER_B, TEXT};
+use crate::config::BackgroundTone;
+use crate::icons::{
+    ACCENT_SKY, CHECKER_DARK_A, CHECKER_DARK_B, CHECKER_LIGHT_A, CHECKER_LIGHT_B, TEXT,
+};
 use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, Painter, Pos2, Rect, Response, Rounding, Sense, Stroke,
     TextureHandle, TextureId, TextureOptions, TextureWrapMode, Ui, Vec2,
@@ -207,41 +209,57 @@ impl CropState {
     }
 }
 
-pub fn create_checker_texture(ctx: &egui::Context) -> TextureHandle {
-    let img = ColorImage {
-        size: [2, 2],
-        pixels: vec![CHECKER_A, CHECKER_B, CHECKER_B, CHECKER_A],
-    };
+pub fn create_checker_textures(ctx: &egui::Context) -> (TextureHandle, TextureHandle) {
     let opts = TextureOptions {
         magnification: egui::TextureFilter::Nearest,
         minification: egui::TextureFilter::Nearest,
         wrap_mode: TextureWrapMode::Repeat,
         mipmap_mode: None,
     };
-    ctx.load_texture("photex_checker_tile", img, opts)
+    let dark = ctx.load_texture(
+        "photex_checker_dark",
+        ColorImage {
+            size: [2, 2],
+            pixels: vec![CHECKER_DARK_A, CHECKER_DARK_B, CHECKER_DARK_B, CHECKER_DARK_A],
+        },
+        opts,
+    );
+    let light = ctx.load_texture(
+        "photex_checker_light",
+        ColorImage {
+            size: [2, 2],
+            pixels: vec![CHECKER_LIGHT_A, CHECKER_LIGHT_B, CHECKER_LIGHT_B, CHECKER_LIGHT_A],
+        },
+        opts,
+    );
+    (dark, light)
 }
 
 pub fn draw_background(
     painter: &Painter,
     rect: Rect,
-    bg: BackgroundMode,
-    checker_tex: TextureId,
+    tone: BackgroundTone,
+    checker_enabled: bool,
+    checker_dark: TextureId,
+    checker_light: TextureId,
 ) {
-    match bg {
-        BackgroundMode::Black => {
-            painter.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(0x11, 0x11, 0x11));
-        }
-        BackgroundMode::White => {
-            painter.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(0xee, 0xee, 0xee));
-        }
-        BackgroundMode::Checker => {
-            let tile_pt = 24.0;
-            let uv = Rect::from_min_max(
-                Pos2::ZERO,
-                Pos2::new(rect.width() / tile_pt, rect.height() / tile_pt),
-            );
-            painter.image(checker_tex, rect, uv, Color32::WHITE);
-        }
+    if !checker_enabled {
+        let fill = match tone {
+            BackgroundTone::Black => Color32::BLACK,
+            BackgroundTone::White => Color32::WHITE,
+        };
+        painter.rect_filled(rect, Rounding::ZERO, fill);
+    } else {
+        let tex = match tone {
+            BackgroundTone::Black => checker_dark,
+            BackgroundTone::White => checker_light,
+        };
+        let tile_pt = 24.0;
+        let uv = Rect::from_min_max(
+            Pos2::ZERO,
+            Pos2::new(rect.width() / tile_pt, rect.height() / tile_pt),
+        );
+        painter.image(tex, rect, uv, Color32::WHITE);
     }
 }
 
@@ -283,10 +301,12 @@ pub fn render_image_viewport(
     ui: &mut Ui,
     viewport: Rect,
     texture_id: TextureId,
-    checker_tex: TextureId,
+    checker_dark: TextureId,
+    checker_light: TextureId,
     img_w: u32,
     img_h: u32,
-    bg: BackgroundMode,
+    bg_tone: BackgroundTone,
+    checker_enabled: bool,
     camera: &mut ViewCamera,
     crop: Option<&mut CropState>,
     allow_keyboard: bool,
@@ -300,7 +320,14 @@ pub fn render_image_viewport(
 
     let response = ui.allocate_rect(viewport, Sense::click_and_drag());
     let painter = ui.painter_at(viewport);
-    draw_background(&painter, viewport, bg, checker_tex);
+    draw_background(
+        &painter,
+        viewport,
+        bg_tone,
+        checker_enabled,
+        checker_dark,
+        checker_light,
+    );
 
     let crop_active = crop.as_ref().map(|c| c.active).unwrap_or(false);
     let draw_rad = if crop_active { 0.0 } else { camera.rotation_rad };
@@ -330,7 +357,7 @@ pub fn render_image_viewport(
         }
     }
 
-    // 中クリック単独（ドラッグなし）で 100% 表示
+    // 中クリック単独で 100% 表示
     if response.clicked_by(egui::PointerButton::Middle) {
         camera.set_100_percent();
         camera_changed = true;
@@ -360,7 +387,7 @@ pub fn render_image_viewport(
 
     if allow_keyboard {
         let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
-        let (q, e, w, a, s, d, f_p, x_p, z_down, c_down, z_p, c_p, v_p, ctrl, shift) =
+        let (q, e, w, a, s, d, f_p, r_p, z_down, c_down, z_p, c_p, x_p, ctrl, shift) =
             ui.input(|i| {
                 (
                     i.key_down(egui::Key::Q),
@@ -370,12 +397,12 @@ pub fn render_image_viewport(
                     i.key_down(egui::Key::S),
                     i.key_down(egui::Key::D),
                     i.key_pressed(egui::Key::F),
-                    i.key_pressed(egui::Key::X),
+                    i.key_pressed(egui::Key::R),
                     i.key_down(egui::Key::Z),
                     i.key_down(egui::Key::C),
                     i.key_pressed(egui::Key::Z),
                     i.key_pressed(egui::Key::C),
-                    i.key_pressed(egui::Key::V),
+                    i.key_pressed(egui::Key::X),
                     i.modifiers.ctrl,
                     i.modifiers.shift,
                 )
@@ -424,7 +451,7 @@ pub fn render_image_viewport(
                 camera.fit(viewport, img_w, img_h, ppp);
                 camera_changed = true;
             }
-            if x_p {
+            if r_p {
                 camera.set_100_percent();
                 camera_changed = true;
             }
@@ -451,7 +478,7 @@ pub fn render_image_viewport(
                         ui.ctx().request_repaint();
                     }
                 }
-                if v_p && camera.rotation_rad.abs() > 0.0001 {
+                if x_p && camera.rotation_rad.abs() > 0.0001 {
                     camera.rotation_rad = 0.0;
                     camera_changed = true;
                 }

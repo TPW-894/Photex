@@ -27,7 +27,7 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(Arc::new(icon));
     }
 
-let options = eframe::NativeOptions {
+    let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
@@ -56,10 +56,10 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn setup_japanese_fonts(ctx: &egui::Context) {
     let candidates: &[(&str, f32)] = &[
-        (r"C:\Windows\Fonts\meiryo.ttc", 0.09),
-        (r"C:\Windows\Fonts\YuGothR.ttc", 0.14),
-        (r"C:\Windows\Fonts\msgothic.ttc", 0.05),
-        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0.06),
+        (r"C:\Windows\Fonts\meiryo.ttc", -0.02),
+        (r"C:\Windows\Fonts\YuGothR.ttc", 0.02),
+        (r"C:\Windows\Fonts\msgothic.ttc", -0.02),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0.0),
     ];
 
     for &(path, y_offset) in candidates {

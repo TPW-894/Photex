@@ -1,12 +1,13 @@
-use crate::config::{AppConfig, SortMode};
+use crate::config::{AppConfig, BackgroundTone, SortMode};
 use crate::icons::{
     self, action_btn, ctx_menu_item, ctx_menu_sep, icon_btn, icon_btn_enabled, icon_btn_holdable,
-    photex_tooltip, separator_v, sharp_zoom_slider, text_toggle_btn, titlebar_win_btn, Icon,
-    ACCENT_SKY, BG, INFO_TEXT, LINE, LINE2, PANEL, PANEL2, PANEL_GLASS, SUB, TEXT,
+    photex_tooltip, separator_v, sharp_index_slider, sharp_zoom_slider, small_icon_btn,
+    text_toggle_btn, titlebar_win_btn, Icon, ACCENT_SKY, BG, INFO_TEXT, LINE, LINE2, PANEL,
+    PANEL2, PANEL_GLASS, SUB, TEXT,
 };
-use crate::loader::{list_sibling_images, ChannelMask, LoadedImage, SUPPORTED_EXTS};
+use crate::loader::{list_sibling_images, ChannelMask, LoadedImage, MediaKind, SUPPORTED_EXTS};
 use crate::viewer::{
-    create_checker_texture, render_image_viewport, CropState, SyncBasis, ViewCamera,
+    create_checker_textures, render_image_viewport, CropState, SyncBasis, ViewCamera,
 };
 use eframe::egui::{
     self, Align, Color32, CursorIcon, Layout, Pos2, Rect, ResizeDirection, Rounding, Sense, Stroke,
@@ -62,12 +63,25 @@ enum PaneSide {
     Right,
 }
 
+impl PaneSide {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
 struct Pane {
     id: &'static str,
     image: Option<LoadedImage>,
     texture: Option<TextureHandle>,
+    frame_index: usize,
+    applied_frame: usize,
     applied_mask: ChannelMask,
     applied_filter: crate::config::FilterMode,
+    gif_playing: bool,
+    gif_last_tick: Instant,
     camera: ViewCamera,
     siblings: Vec<PathBuf>,
     sibling_index: Option<usize>,
@@ -84,8 +98,12 @@ impl Pane {
             id,
             image: None,
             texture: None,
+            frame_index: 0,
+            applied_frame: 0,
             applied_mask: ChannelMask::default(),
             applied_filter: filter,
+            gif_playing: true,
+            gif_last_tick: Instant::now(),
             camera: ViewCamera::default(),
             siblings: Vec::new(),
             sibling_index: None,
@@ -95,6 +113,51 @@ impl Pane {
             pending_reload_at: None,
             reload_retries: 0,
         }
+    }
+
+    fn current_dims(&self) -> Option<(u32, u32)> {
+        let img = self.image.as_ref()?;
+        let f = img.frame(self.frame_index);
+        Some((f.width, f.height))
+    }
+
+    fn load_loaded_image(
+        &mut self,
+        ctx: &egui::Context,
+        loaded: LoadedImage,
+        mask: ChannelMask,
+        filter: crate::config::FilterMode,
+        sort_mode: SortMode,
+        preserve_camera: bool,
+    ) {
+        self.frame_index = 0;
+        self.applied_frame = 0;
+        self.gif_playing = matches!(loaded.kind, MediaKind::AnimatedGif);
+        self.gif_last_tick = Instant::now();
+
+        let color_img = loaded.to_color_image(0, mask);
+        let opts = egui::TextureOptions {
+            magnification: filter.to_egui(),
+            minification: filter.to_egui(),
+            ..Default::default()
+        };
+        self.texture = Some(ctx.load_texture(format!("photex_{}", self.id), color_img, opts));
+        self.applied_mask = mask;
+        self.applied_filter = filter;
+
+        if !preserve_camera {
+            self.camera = ViewCamera::default();
+            if let Some(p) = &loaded.path {
+                self.setup_watcher(ctx, p);
+                self.refresh_siblings(p, sort_mode);
+            } else {
+                self._watcher = None;
+                self.reload_rx = None;
+                self.siblings.clear();
+                self.sibling_index = None;
+            }
+        }
+        self.image = Some(loaded);
     }
 
     fn load_file(
@@ -107,25 +170,7 @@ impl Pane {
         preserve_camera: bool,
     ) -> Result<(), String> {
         let loaded = LoadedImage::load_from_path(path)?;
-        let color_img = loaded.to_color_image(mask);
-        let opts = egui::TextureOptions {
-            magnification: filter.to_egui(),
-            minification: filter.to_egui(),
-            ..Default::default()
-        };
-
-        let tex = ctx.load_texture(format!("photex_{}", self.id), color_img, opts);
-        self.texture = Some(tex);
-        self.applied_mask = mask;
-        self.applied_filter = filter;
-
-        if !preserve_camera {
-            self.camera = ViewCamera::default();
-            self.setup_watcher(ctx, path);
-            self.refresh_siblings(path, sort_mode);
-        }
-
-        self.image = Some(loaded);
+        self.load_loaded_image(ctx, loaded, mask, filter, sort_mode, preserve_camera);
         Ok(())
     }
 
@@ -166,6 +211,24 @@ impl Pane {
         self.sibling_index = self.siblings.iter().position(|p| p == current);
     }
 
+    fn advance_gif_if_needed(&mut self, ctx: &egui::Context) {
+        let Some(img) = &self.image else { return };
+        if img.kind != MediaKind::AnimatedGif || !self.gif_playing || img.frame_count() <= 1 {
+            return;
+        }
+        let delay = Duration::from_millis(img.frame(self.frame_index).delay_ms.max(20) as u64);
+        let elapsed = self.gif_last_tick.elapsed();
+        if elapsed >= delay {
+            self.frame_index = (self.frame_index + 1) % img.frame_count();
+            self.gif_last_tick = Instant::now();
+            let next_delay =
+                Duration::from_millis(img.frame(self.frame_index).delay_ms.max(20) as u64);
+            ctx.request_repaint_after(next_delay);
+        } else {
+            ctx.request_repaint_after(delay.saturating_sub(elapsed));
+        }
+    }
+
     fn sync_texture_if_needed(
         &mut self,
         ctx: &egui::Context,
@@ -173,8 +236,11 @@ impl Pane {
         filter: crate::config::FilterMode,
     ) {
         let Some(img) = &self.image else { return };
-        if self.applied_mask != mask || self.applied_filter != filter {
-            let color_img = img.to_color_image(mask);
+        if self.applied_mask != mask
+            || self.applied_filter != filter
+            || self.applied_frame != self.frame_index
+        {
+            let color_img = img.to_color_image(self.frame_index, mask);
             let opts = egui::TextureOptions {
                 magnification: filter.to_egui(),
                 minification: filter.to_egui(),
@@ -183,6 +249,7 @@ impl Pane {
             self.texture = Some(ctx.load_texture(format!("photex_{}", self.id), color_img, opts));
             self.applied_mask = mask;
             self.applied_filter = filter;
+            self.applied_frame = self.frame_index;
         }
     }
 
@@ -207,7 +274,7 @@ impl Pane {
         if let Some(due) = self.pending_reload_at {
             if Instant::now() >= due {
                 self.pending_reload_at = None;
-                if let Some(path) = self.image.as_ref().map(|i| i.path.clone()) {
+                if let Some(path) = self.image.as_ref().and_then(|i| i.path.clone()) {
                     match self.load_file(ctx, &path, mask, filter, sort_mode, true) {
                         Ok(()) => return Some("画像を再読み込みしました".to_string()),
                         Err(_) if self.reload_retries < 3 => {
@@ -229,15 +296,18 @@ impl Pane {
 
 pub struct PhotexApp {
     config: AppConfig,
-    checker_tex: TextureHandle,
+    checker_dark_tex: TextureHandle,
+    checker_light_tex: TextureHandle,
     left: Pane,
     right: Pane,
     active_pane: PaneSide,
+    bar_target_pane: PaneSide,
     channel_mask: ChannelMask,
     compare_open: bool,
     sync_enabled: bool,
     sync_basis: SyncBasis,
     crop: CropState,
+    crop_pane: PaneSide,
     show_shortcuts: bool,
     fullscreen: bool,
     fs_top_visible: bool,
@@ -256,19 +326,22 @@ impl PhotexApp {
         initial_file: Option<PathBuf>,
     ) -> Self {
         icons::apply_photex_style(&cc.egui_ctx);
-        let checker_tex = create_checker_texture(&cc.egui_ctx);
+        let (checker_dark_tex, checker_light_tex) = create_checker_textures(&cc.egui_ctx);
         let filter = config.filter_mode;
         Self {
             config,
-            checker_tex,
+            checker_dark_tex,
+            checker_light_tex,
             left: Pane::new("left", filter),
             right: Pane::new("right", filter),
             active_pane: PaneSide::Left,
+            bar_target_pane: PaneSide::Left,
             channel_mask: ChannelMask::default(),
             compare_open: false,
             sync_enabled: true,
             sync_basis: SyncBasis::WindowSize,
             crop: CropState::default(),
+            crop_pane: PaneSide::Left,
             show_shortcuts: false,
             fullscreen: false,
             fs_top_visible: false,
@@ -278,6 +351,42 @@ impl PhotexApp {
             zoom_input_buf: String::new(),
             zoom_input_editing: false,
             zoom_input_just_opened: false,
+        }
+    }
+
+    fn effective_bar_target(&self) -> PaneSide {
+        if self.compare_open && !self.sync_enabled {
+            self.bar_target_pane
+        } else {
+            PaneSide::Left
+        }
+    }
+
+    fn pane(&self, side: PaneSide) -> &Pane {
+        match side {
+            PaneSide::Left => &self.left,
+            PaneSide::Right => &self.right,
+        }
+    }
+
+    fn pane_mut(&mut self, side: PaneSide) -> &mut Pane {
+        match side {
+            PaneSide::Left => &mut self.left,
+            PaneSide::Right => &mut self.right,
+        }
+    }
+
+    fn sync_from_side(&mut self, side: PaneSide, ppp: f32) {
+        if !self.compare_open || !self.sync_enabled {
+            return;
+        }
+        match side {
+            PaneSide::Left => {
+                Self::sync_camera_from_to(&self.left, &mut self.right, self.sync_basis, ppp)
+            }
+            PaneSide::Right => {
+                Self::sync_camera_from_to(&self.right, &mut self.left, self.sync_basis, ppp)
+            }
         }
     }
 
@@ -298,13 +407,10 @@ impl PhotexApp {
         let mask = self.channel_mask;
         let filter = self.config.filter_mode;
         let sort = self.config.sort_mode;
-        let res = match side {
-            PaneSide::Right => self.right.load_file(ctx, path, mask, filter, sort, false),
-            PaneSide::Left => {
-                self.crop.active = false;
-                self.left.load_file(ctx, path, mask, filter, sort, false)
-            }
-        };
+        if self.crop.active && self.crop_pane == side {
+            self.crop.active = false;
+        }
+        let res = self.pane_mut(side).load_file(ctx, path, mask, filter, sort, false);
         match res {
             Ok(()) => {
                 self.active_pane = side;
@@ -321,11 +427,70 @@ impl PhotexApp {
         }
     }
 
-    fn navigate_sibling(&mut self, ctx: &egui::Context, side: PaneSide, delta: isize) {
-        let pane = match side {
-            PaneSide::Left => &self.left,
-            PaneSide::Right => &self.right,
+    fn paste_from_clipboard(&mut self, ctx: &egui::Context, side: PaneSide) {
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            self.toast("クリップボードにアクセスできません");
+            return;
         };
+
+        // 1. まずテキストとしてパス貼り付けを試行（前後の引用符 " を考慮）
+        if let Ok(text) = cb.get_text() {
+            let trimmed = text.trim();
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(trimmed)
+                .trim();
+
+            if !unquoted.is_empty() {
+                let p = Path::new(unquoted);
+                if p.is_file() {
+                    self.load_into_pane(ctx, p, side);
+                    return;
+                }
+            }
+        }
+
+        // 2. 画像データの貼り付けを試行
+        if let Ok(img) = cb.get_image() {
+            let loaded = LoadedImage::from_clipboard_rgba(
+                img.width as u32,
+                img.height as u32,
+                img.bytes.into_owned(),
+            );
+            if self.crop.active && self.crop_pane == side {
+                self.crop.active = false;
+            }
+            let mask = self.channel_mask;
+            let filter = self.config.filter_mode;
+            let sort = self.config.sort_mode;
+            self.pane_mut(side)
+                .load_loaded_image(ctx, loaded, mask, filter, sort, false);
+            self.active_pane = side;
+            self.toast("クリップボードから画像を読み込みました");
+            return;
+        }
+
+        self.toast("貼り付け可能な画像またはファイルパスがありません");
+    }
+
+    fn toggle_crop_for_pane(&mut self, side: PaneSide) {
+        let Some((w, h)) = self.pane(side).current_dims() else {
+            return;
+        };
+        if self.crop.active && self.crop_pane == side {
+            self.crop.active = false;
+        } else {
+            self.crop_pane = side;
+            self.crop.active = true;
+            self.pane_mut(side).camera.rotation_rad = 0.0;
+            self.crop.reset_to_image(w, h);
+        }
+    }
+
+    fn navigate_sibling(&mut self, ctx: &egui::Context, side: PaneSide, delta: isize) {
+        let pane = self.pane(side);
         if pane.siblings.is_empty() {
             return;
         }
@@ -338,18 +503,18 @@ impl PhotexApp {
     }
 
     fn copy_pane_image(&mut self, side: PaneSide) {
-        let pane = match side {
-            PaneSide::Left => &self.left,
-            PaneSide::Right => &self.right,
+        let (rgba, w, h) = {
+            let pane = self.pane(side);
+            let Some(img) = &pane.image else { return };
+            let f = img.frame(pane.frame_index);
+            if self.crop.active && self.crop_pane == side {
+                let (x, y, cw, ch) = self.crop.as_u32(f.width, f.height);
+                (img.crop_rgba(pane.frame_index, x, y, cw, ch), cw, ch)
+            } else {
+                (f.rgba.clone(), f.width, f.height)
+            }
         };
-        let Some(img) = &pane.image else { return };
-        if side == PaneSide::Left && self.crop.active {
-            let (x, y, w, h) = self.crop.as_u32(img.width, img.height);
-            let cropped = img.crop_rgba(x, y, w, h);
-            self.copy_rgba_to_clipboard(cropped, w, h);
-        } else {
-            self.copy_rgba_to_clipboard(img.rgba.clone(), img.width, img.height);
-        }
+        self.copy_rgba_to_clipboard(rgba, w, h);
     }
 
     fn copy_rgba_to_clipboard(&mut self, rgba: Vec<u8>, width: u32, height: u32) {
@@ -370,12 +535,10 @@ impl PhotexApp {
     }
 
     fn copy_path_to_clipboard(&mut self, side: PaneSide) {
-        let pane = match side {
-            PaneSide::Left => &self.left,
-            PaneSide::Right => &self.right,
+        let Some(path) = self.pane(side).image.as_ref().and_then(|i| i.path.clone()) else {
+            return;
         };
-        let Some(img) = &pane.image else { return };
-        let path_str = img.path.to_string_lossy().into_owned();
+        let path_str = path.to_string_lossy().into_owned();
         if let Ok(mut cb) = arboard::Clipboard::new() {
             if cb.set_text(path_str).is_ok() {
                 self.toast("パスをコピーしました");
@@ -384,16 +547,14 @@ impl PhotexApp {
     }
 
     fn reveal_in_explorer(&mut self, side: PaneSide) {
-        let pane = match side {
-            PaneSide::Left => &self.left,
-            PaneSide::Right => &self.right,
+        let Some(path) = self.pane(side).image.as_ref().and_then(|i| i.path.clone()) else {
+            return;
         };
-        let Some(img) = &pane.image else { return };
 
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            let abs = std::fs::canonicalize(&img.path).unwrap_or_else(|_| img.path.clone());
+            let abs = std::fs::canonicalize(&path).unwrap_or(path);
             let mut s = abs.to_string_lossy().replace('/', "\\");
             if let Some(stripped) = s.strip_prefix(r"\\?\") {
                 s = stripped.to_string();
@@ -404,20 +565,30 @@ impl PhotexApp {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            if let Some(parent) = img.path.parent() {
+            if let Some(parent) = path.parent() {
                 let _ = Command::new("xdg-open").arg(parent).spawn();
             }
         }
     }
 
     fn save_cropped_image(&mut self) {
-        let Some(img) = &self.left.image else { return };
-        let (x, y, w, h) = self.crop.as_u32(img.width, img.height);
-        let stem = img
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("cropped");
+        let side = self.crop_pane;
+        let (frame_idx, img_w, img_h, stem, dir) = {
+            let pane = self.pane(side);
+            let Some(img) = &pane.image else { return };
+            let f = img.frame(pane.frame_index);
+            let stem = img
+                .path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("cropped")
+                .to_string();
+            let dir = img.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+            (pane.frame_index, f.width, f.height, stem, dir)
+        };
+
+        let (x, y, w, h) = self.crop.as_u32(img_w, img_h);
         let default_name = format!("{stem}_crop.png");
 
         let mut dialog = rfd::FileDialog::new()
@@ -427,12 +598,15 @@ impl PhotexApp {
             .add_filter("WebP", &["webp"])
             .add_filter("TGA", &["tga"])
             .add_filter("BMP", &["bmp"]);
-        if let Some(dir) = img.path.parent() {
-            dialog = dialog.set_directory(dir);
+        if let Some(d) = dir {
+            dialog = dialog.set_directory(d);
         }
 
         if let Some(save_path) = dialog.save_file() {
-            let cropped = img.crop_rgba(x, y, w, h);
+            let cropped = {
+                let Some(img) = &self.pane(side).image else { return };
+                img.crop_rgba(frame_idx, x, y, w, h)
+            };
             let Some(buf) = image::RgbaImage::from_raw(w, h, cropped) else {
                 self.toast("トリミングデータの生成に失敗しました");
                 return;
@@ -458,17 +632,17 @@ impl PhotexApp {
     }
 
     fn sync_camera_from_to(src: &Pane, dst: &mut Pane, basis: SyncBasis, ppp: f32) {
-        let (Some(s_img), Some(d_img)) = (&src.image, &dst.image) else {
+        let (Some((sw, sh)), Some((dw, dh))) = (src.current_dims(), dst.current_dims()) else {
             return;
         };
         dst.camera.rotation_rad = src.camera.rotation_rad;
-        let s_size = Vec2::new(s_img.width as f32, s_img.height as f32);
-        let d_size = Vec2::new(d_img.width as f32, d_img.height as f32);
+        let s_size = Vec2::new(sw as f32, sh as f32);
+        let d_size = Vec2::new(dw as f32, dh as f32);
 
         match basis {
             SyncBasis::WindowSize => {
-                let s_fit = src.camera.calc_fit_zoom(src.last_viewport, s_img.width, s_img.height, ppp);
-                let d_fit = dst.camera.calc_fit_zoom(dst.last_viewport, d_img.width, d_img.height, ppp);
+                let s_fit = src.camera.calc_fit_zoom(src.last_viewport, sw, sh, ppp);
+                let d_fit = dst.camera.calc_fit_zoom(dst.last_viewport, dw, dh, ppp);
                 let rel_zoom = src.camera.zoom / s_fit.max(0.0001);
                 dst.camera.zoom = (rel_zoom * d_fit).clamp(0.05, 32.0);
                 dst.camera.center_uv = src.camera.center_uv;
@@ -525,80 +699,148 @@ impl PhotexApp {
         }
     }
 
-    fn draw_responsive_file_info(ui: &mut egui::Ui, img: &LoadedImage, max_w: f32) {
-        if max_w < 24.0 {
+    /// 情報削り順:
+    /// 1. 中黒スペース → 2. サイズ単位前スペース → 3. 形式 → 4. ファイル名残り10文字まで末尾から
+    /// → 5. dpi → 6. bit → 7. サイズ → 8. 解像度 → 9. ファイル名末尾からさらに削る
+    fn draw_responsive_file_info(ui: &mut egui::Ui, img: &LoadedImage, frame_idx: usize, max_w: f32) {
+        if max_w < 20.0 {
             return;
         }
         let font_name = egui::FontId::proportional(11.5);
         let font_meta = egui::FontId::monospace(11.0);
+        let fr = img.frame(frame_idx);
 
-        let dpi_part = img.dpi.map(|d| format!("{d}dpi"));
-        let build_meta = |spaced: bool, with_ext: bool| -> String {
-            let sep = if spaced { " · " } else { "·" };
+        let build_meta = |dot_sp: bool,
+                          size_sp: bool,
+                          with_ext: bool,
+                          with_dpi: bool,
+                          with_bit: bool,
+                          with_size: bool,
+                          with_res: bool|
+         -> String {
+            let sep = if dot_sp { " · " } else { "·" };
             let mut parts: Vec<String> = Vec::with_capacity(5);
             if with_ext && !img.extension.is_empty() {
                 parts.push(img.extension.clone());
             }
-            parts.push(format!("{}×{}", img.width, img.height));
-            parts.push(format!("{}bit", img.bit_depth));
-            if let Some(d) = &dpi_part {
-                parts.push(d.clone());
+            if with_res {
+                parts.push(format!("{}×{}", fr.width, fr.height));
             }
-            parts.push(img.formatted_size());
-            format!("{sep}{}", parts.join(sep))
-        };
-
-        let measure = |ui: &egui::Ui, name: &str, meta: &str| -> f32 {
-            ui.fonts(|f| {
-                let w1 = f.layout_no_wrap(name.to_string(), font_name.clone(), TEXT).size().x;
-                let w2 = f.layout_no_wrap(meta.to_string(), font_meta.clone(), INFO_TEXT).size().x;
-                w1 + w2
-            })
-        };
-
-        let meta0 = build_meta(true, true);
-        if measure(ui, &img.file_name, &meta0) <= max_w {
-            ui.label(egui::RichText::new(&img.file_name).font(font_name).color(TEXT));
-            ui.label(egui::RichText::new(meta0).font(font_meta).color(INFO_TEXT));
-            return;
-        }
-
-        let meta1 = build_meta(false, true);
-        if measure(ui, &img.file_name, &meta1) <= max_w {
-            ui.label(egui::RichText::new(&img.file_name).font(font_name).color(TEXT));
-            ui.label(egui::RichText::new(meta1).font(font_meta).color(INFO_TEXT));
-            return;
-        }
-
-        let meta2 = build_meta(false, false);
-        if measure(ui, &img.file_name, &meta2) <= max_w {
-            ui.label(egui::RichText::new(&img.file_name).font(font_name).color(TEXT));
-            ui.label(egui::RichText::new(meta2).font(font_meta).color(INFO_TEXT));
-            return;
-        }
-
-        let chars: Vec<char> = img.file_name.chars().collect();
-        let meta_w = ui.fonts(|f| f.layout_no_wrap(meta2.clone(), font_meta.clone(), INFO_TEXT).size().x);
-        let avail_name = (max_w - meta_w).max(0.0);
-
-        if avail_name > 18.0 {
-            let mut trimmed = String::new();
-            for start in 1..chars.len() {
-                let candidate: String = std::iter::once('…')
-                    .chain(chars[start..].iter().copied())
-                    .collect();
-                let w = ui.fonts(|f| f.layout_no_wrap(candidate.clone(), font_name.clone(), TEXT).size().x);
-                if w <= avail_name {
-                    trimmed = candidate;
-                    break;
+            if with_bit {
+                parts.push(format!("{}bit", img.bit_depth));
+            }
+            if with_dpi {
+                if let Some(d) = img.dpi {
+                    parts.push(format!("{d}dpi"));
                 }
             }
-            if !trimmed.is_empty() {
-                ui.label(egui::RichText::new(trimmed).font(font_name).color(TEXT));
+            if with_size {
+                parts.push(img.formatted_size(size_sp));
+            }
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!("{sep}{}", parts.join(sep))
+            }
+        };
+
+        let measure_name = |ui: &egui::Ui, s: &str| -> f32 {
+            ui.fonts(|f| f.layout_no_wrap(s.to_string(), font_name.clone(), TEXT).size().x)
+        };
+        let measure_meta = |ui: &egui::Ui, s: &str| -> f32 {
+            if s.is_empty() {
+                0.0
+            } else {
+                ui.fonts(|f| f.layout_no_wrap(s.to_string(), font_meta.clone(), INFO_TEXT).size().x)
+            }
+        };
+        let render_pair = |ui: &mut egui::Ui, name: &str, meta: &str| {
+            if !name.is_empty() {
+                ui.label(egui::RichText::new(name).font(font_name.clone()).color(TEXT));
+            }
+            if !meta.is_empty() {
+                ui.label(egui::RichText::new(meta).font(font_meta.clone()).color(INFO_TEXT));
+            }
+        };
+
+        let full_name = &img.file_name;
+        let full_name_w = measure_name(ui, full_name);
+
+        // 0: フル表示
+        let m0 = build_meta(true, true, true, true, true, true, true);
+        if full_name_w + measure_meta(ui, &m0) <= max_w {
+            render_pair(ui, full_name, &m0);
+            return;
+        }
+        // 1: 中黒スペース削り
+        let m1 = build_meta(false, true, true, true, true, true, true);
+        if full_name_w + measure_meta(ui, &m1) <= max_w {
+            render_pair(ui, full_name, &m1);
+            return;
+        }
+        // 2: サイズ単位前のスペース削り
+        let m2 = build_meta(false, false, true, true, true, true, true);
+        if full_name_w + measure_meta(ui, &m2) <= max_w {
+            render_pair(ui, full_name, &m2);
+            return;
+        }
+        // 3: 形式削り
+        let m3 = build_meta(false, false, false, true, true, true, true);
+        if full_name_w + measure_meta(ui, &m3) <= max_w {
+            render_pair(ui, full_name, &m3);
+            return;
+        }
+
+        // 4: ファイル名を残り10文字分まで末尾から削る
+        let chars: Vec<char> = full_name.chars().collect();
+        let truncate_end = |keep: usize| -> String {
+            if keep >= chars.len() {
+                full_name.clone()
+            } else if keep == 0 {
+                String::new()
+            } else {
+                let mut s: String = chars[..keep].iter().collect();
+                s.push('…');
+                s
+            }
+        };
+
+        let min_keep = chars.len().min(10);
+        let m3_w = measure_meta(ui, &m3);
+        if chars.len() > 10 {
+            for keep in (min_keep..chars.len()).rev() {
+                let cand = truncate_end(keep);
+                if measure_name(ui, &cand) + m3_w <= max_w {
+                    render_pair(ui, &cand, &m3);
+                    return;
+                }
             }
         }
-        if meta_w <= max_w {
-            ui.label(egui::RichText::new(meta2).font(font_meta).color(INFO_TEXT));
+
+        let name10 = truncate_end(min_keep);
+        let name10_w = measure_name(ui, &name10);
+
+        // 5: dpi削り → 6: bit削り → 7: サイズ削り → 8: 解像度削り
+        let stages = [
+            build_meta(false, false, false, false, true, true, true),  // no dpi
+            build_meta(false, false, false, false, false, true, true), // no bit
+            build_meta(false, false, false, false, false, false, true), // no size
+            String::new(),                                              // no res
+        ];
+        for meta in &stages {
+            if name10_w + measure_meta(ui, meta) <= max_w {
+                render_pair(ui, &name10, meta);
+                return;
+            }
+        }
+
+        // 9: ファイル名を10文字未満から末尾からさらに削る
+        for keep in (1..min_keep).rev() {
+            let cand = truncate_end(keep);
+            if measure_name(ui, &cand) <= max_w {
+                render_pair(ui, &cand, "");
+                return;
+            }
         }
     }
 
@@ -606,6 +848,9 @@ impl PhotexApp {
         if let Some(path) = self.initial_file.take() {
             self.load_into_pane(ctx, &path, PaneSide::Left);
         }
+
+        self.left.advance_gif_if_needed(ctx);
+        self.right.advance_gif_if_needed(ctx);
 
         if let Some(msg) = self.left.poll_hot_reload(
             ctx,
@@ -656,15 +901,14 @@ impl PhotexApp {
             self.fs_bottom_visible = true;
         }
 
-        // ドラッグ＆ドロップ（拡張子違いもマジックバイトで自動判別、非対応時はエラー表示）
+        // ドラッグ＆ドロップ
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
             let side = if self.compare_open {
                 match is_pointer_on_right_half(ctx) {
                     Some(true) => PaneSide::Right,
                     Some(false) => PaneSide::Left,
-                    None if self.right.image.is_none() && self.left.image.is_some() => PaneSide::Right,
-                    None => PaneSide::Left,
+                    None => self.active_pane,
                 }
             } else {
                 PaneSide::Left
@@ -682,19 +926,62 @@ impl PhotexApp {
             return;
         }
 
+        let target_pane = if self.compare_open {
+            self.active_pane
+        } else {
+            PaneSide::Left
+        };
+
+        // Ctrl+C: 画像コピー
         let copy_pressed = ctx.input(|i| {
             i.events.iter().any(|e| matches!(e, egui::Event::Copy))
                 || (i.modifiers.ctrl && i.key_pressed(egui::Key::C))
         });
         if copy_pressed {
-            let target = if self.compare_open {
-                self.active_pane
-            } else {
-                PaneSide::Left
-            };
-            self.copy_pane_image(target);
+            self.copy_pane_image(target_pane);
         }
 
+        // Ctrl+V: 画像またはパス貼り付けで開く
+        let paste_pressed = ctx.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                || (i.modifiers.ctrl && i.key_pressed(egui::Key::V))
+        });
+        if paste_pressed {
+            self.paste_from_clipboard(ctx, target_pane);
+        }
+
+        // 1/2/3/4: R/G/B/A チャンネルトグル
+        let (k1, k2, k3, k4, kv, ctrl) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Num1),
+                i.key_pressed(egui::Key::Num2),
+                i.key_pressed(egui::Key::Num3),
+                i.key_pressed(egui::Key::Num4),
+                i.key_pressed(egui::Key::V),
+                i.modifiers.ctrl,
+            )
+        });
+        if !ctrl {
+            if k1 {
+                self.channel_mask.r = !self.channel_mask.r;
+            }
+            if k2 {
+                self.channel_mask.g = !self.channel_mask.g;
+            }
+            if k3 {
+                self.channel_mask.b = !self.channel_mask.b;
+            }
+            if k4 {
+                self.channel_mask.a = !self.channel_mask.a;
+            }
+            // V: フルスクリーン切り替え
+            if kv {
+                self.fullscreen = !self.fullscreen;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+            }
+        }
+
+        // 前・次の画像（2ペイン外でも最後にいた active_pane を操作）
         let prev = ctx.input(|i| {
             i.key_pressed(egui::Key::ArrowLeft)
                 || i.pointer.button_clicked(egui::PointerButton::Extra1)
@@ -704,14 +991,7 @@ impl PhotexApp {
                 || i.pointer.button_clicked(egui::PointerButton::Extra2)
         });
         if prev || next {
-            let target = if self.compare_open {
-                is_pointer_on_right_half(ctx)
-                    .map(|r| if r { PaneSide::Right } else { PaneSide::Left })
-                    .unwrap_or(self.active_pane)
-            } else {
-                PaneSide::Left
-            };
-            self.navigate_sibling(ctx, target, if prev { -1 } else { 1 });
+            self.navigate_sibling(ctx, target_pane, if prev { -1 } else { 1 });
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -727,14 +1007,13 @@ impl PhotexApp {
     }
 
     fn ui_viewport_context_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, side: PaneSide) {
-        ui.set_min_width(225.0);
-        let (has_img, has_siblings, has_rot) = {
-            let pane = match side {
-                PaneSide::Left => &self.left,
-                PaneSide::Right => &self.right,
-            };
+        self.active_pane = side;
+        ui.set_min_width(176.0);
+        let (has_img, has_path, has_siblings, has_rot) = {
+            let pane = self.pane(side);
             (
                 pane.image.is_some(),
+                pane.image.as_ref().and_then(|i| i.path.as_ref()).is_some(),
                 pane.siblings.len() > 1,
                 pane.camera.rotation_rad.abs() > 0.001,
             )
@@ -744,95 +1023,47 @@ impl PhotexApp {
         if ctx_menu_item(ui, "画像を開く...", "", true) {
             self.open_file_dialog(ctx, side);
         }
+        if ctx_menu_item(ui, "貼り付けで開く", "Ctrl+V", true) {
+            self.paste_from_clipboard(ctx, side);
+        }
         if ctx_menu_item(ui, "画像をコピー", "Ctrl+C", has_img) {
             self.copy_pane_image(side);
         }
-        if ctx_menu_item(ui, "ファイルパスをコピー", "", has_img) {
+        if ctx_menu_item(ui, "パスをコピー", "", has_path) {
             self.copy_path_to_clipboard(side);
         }
-        if ctx_menu_item(ui, "ファイルの場所を開く", "", has_img) {
+        if ctx_menu_item(ui, "場所を開く", "", has_path) {
             self.reveal_in_explorer(side);
         }
 
         ctx_menu_sep(ui);
 
-        if ctx_menu_item(ui, "ウィンドウに合わせる", "F", has_img) {
-            match side {
-                PaneSide::Left => {
-                    if let Some(img) = &self.left.image {
-                        self.left.camera.fit(self.left.last_viewport, img.width, img.height, ppp);
-                        if self.compare_open && self.sync_enabled {
-                            Self::sync_camera_from_to(&self.left, &mut self.right, self.sync_basis, ppp);
-                        }
-                    }
-                }
-                PaneSide::Right => {
-                    if let Some(img) = &self.right.image {
-                        self.right.camera.fit(self.right.last_viewport, img.width, img.height, ppp);
-                        if self.compare_open && self.sync_enabled {
-                            Self::sync_camera_from_to(&self.right, &mut self.left, self.sync_basis, ppp);
-                        }
-                    }
-                }
+        if ctx_menu_item(ui, "ウィンドウ合わせ", "F", has_img) {
+            if let Some((w, h)) = self.pane(side).current_dims() {
+                let vp = self.pane(side).last_viewport;
+                self.pane_mut(side).camera.fit(vp, w, h, ppp);
+                self.sync_from_side(side, ppp);
             }
         }
-        if ctx_menu_item(ui, "100% で表示", "X / 中クリック", has_img) {
-            match side {
-                PaneSide::Left => {
-                    self.left.camera.set_100_percent();
-                    if self.compare_open && self.sync_enabled {
-                        Self::sync_camera_from_to(&self.left, &mut self.right, self.sync_basis, ppp);
-                    }
-                }
-                PaneSide::Right => {
-                    self.right.camera.set_100_percent();
-                    if self.compare_open && self.sync_enabled {
-                        Self::sync_camera_from_to(&self.right, &mut self.left, self.sync_basis, ppp);
-                    }
-                }
-            }
+        if ctx_menu_item(ui, "100% で表示", "R", has_img) {
+            self.pane_mut(side).camera.set_100_percent();
+            self.sync_from_side(side, ppp);
         }
 
         ctx_menu_sep(ui);
 
-        let can_rot = has_img && !self.crop.active;
+        let can_rot = has_img && !(self.crop.active && self.crop_pane == side);
         if ctx_menu_item(ui, "左に90°回転", "Shift+Z", can_rot) {
-            match side {
-                PaneSide::Left => {
-                    self.left.camera.rotation_rad -= std::f32::consts::FRAC_PI_2;
-                    if self.compare_open && self.sync_enabled {
-                        self.right.camera.rotation_rad = self.left.camera.rotation_rad;
-                    }
-                }
-                PaneSide::Right => {
-                    self.right.camera.rotation_rad -= std::f32::consts::FRAC_PI_2;
-                    if self.compare_open && self.sync_enabled {
-                        self.left.camera.rotation_rad = self.right.camera.rotation_rad;
-                    }
-                }
-            }
+            self.pane_mut(side).camera.rotation_rad -= std::f32::consts::FRAC_PI_2;
+            self.sync_from_side(side, ppp);
         }
         if ctx_menu_item(ui, "右に90°回転", "Shift+C", can_rot) {
-            match side {
-                PaneSide::Left => {
-                    self.left.camera.rotation_rad += std::f32::consts::FRAC_PI_2;
-                    if self.compare_open && self.sync_enabled {
-                        self.right.camera.rotation_rad = self.left.camera.rotation_rad;
-                    }
-                }
-                PaneSide::Right => {
-                    self.right.camera.rotation_rad += std::f32::consts::FRAC_PI_2;
-                    if self.compare_open && self.sync_enabled {
-                        self.left.camera.rotation_rad = self.right.camera.rotation_rad;
-                    }
-                }
-            }
+            self.pane_mut(side).camera.rotation_rad += std::f32::consts::FRAC_PI_2;
+            self.sync_from_side(side, ppp);
         }
-        if ctx_menu_item(ui, "回転をリセット", "V", can_rot && has_rot) {
-            self.left.camera.rotation_rad = 0.0;
-            if self.compare_open && self.sync_enabled {
-                self.right.camera.rotation_rad = 0.0;
-            }
+        if ctx_menu_item(ui, "回転をリセット", "X", can_rot && has_rot) {
+            self.pane_mut(side).camera.rotation_rad = 0.0;
+            self.sync_from_side(side, ppp);
         }
 
         ctx_menu_sep(ui);
@@ -846,27 +1077,47 @@ impl PhotexApp {
 
         ctx_menu_sep(ui);
 
-        let crop_label = if self.crop.active {
-            "トリミングを終了"
+        let bg_label = match self.config.background_tone {
+            BackgroundTone::Black => "背景: 黒 → 白",
+            BackgroundTone::White => "背景: 白 → 黒",
+        };
+        if ctx_menu_item(ui, bg_label, "", true) {
+            self.config.background_tone = self.config.background_tone.toggle();
+        }
+        let chk_label = if self.config.checker_enabled {
+            "市松模様: ON"
+        } else {
+            "市松模様: OFF"
+        };
+        if ctx_menu_item(ui, chk_label, "", true) {
+            self.config.checker_enabled = !self.config.checker_enabled;
+        }
+        let flt_label = format!("補間: {}", self.config.filter_mode.label());
+        if ctx_menu_item(ui, &flt_label, "", true) {
+            self.config.filter_mode = self.config.filter_mode.toggle();
+            self.toast(format!("補間方式: {}", self.config.filter_mode.label()));
+        }
+
+        ctx_menu_sep(ui);
+
+        let crop_label = if self.crop.active && self.crop_pane == side {
+            "トリミング終了"
         } else {
             "トリミング"
         };
-        if ctx_menu_item(ui, crop_label, "", self.left.image.is_some()) {
-            self.crop.active = !self.crop.active;
-            if self.crop.active {
-                if let Some(img) = &self.left.image {
-                    self.left.camera.rotation_rad = 0.0;
-                    self.crop.reset_to_image(img.width, img.height);
-                }
-            }
+        if ctx_menu_item(ui, crop_label, "", has_img) {
+            self.toggle_crop_for_pane(side);
         }
         let split_label = if self.compare_open {
-            "1ペイン表示に戻す"
+            "1ペインに戻す"
         } else {
-            "2ペイン比較を開く"
+            "2ペイン比較"
         };
         if ctx_menu_item(ui, split_label, "", true) {
             self.compare_open = !self.compare_open;
+            if !self.compare_open && self.crop_pane == PaneSide::Right {
+                self.crop.active = false;
+            }
             self.left.camera.fit_pending = true;
             self.right.camera.fit_pending = true;
         }
@@ -875,7 +1126,7 @@ impl PhotexApp {
         } else {
             "フルスクリーン"
         };
-        if ctx_menu_item(ui, fs_label, if self.fullscreen { "Esc" } else { "" }, true) {
+        if ctx_menu_item(ui, fs_label, "V", true) {
             self.fullscreen = !self.fullscreen;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
         }
@@ -907,16 +1158,25 @@ impl PhotexApp {
 
             let win_ctl_w = if self.fullscreen { 0.0 } else { 118.0 };
             let right_btns_w = if self.compare_open {
-                235.0 + win_ctl_w
+                205.0 + win_ctl_w
             } else {
-                295.0 + win_ctl_w
+                275.0 + win_ctl_w
             };
-            let avail_info_w = (bar_rect.width() - right_btns_w - 28.0).max(0.0);
+            let toast_w = if let Some((msg, _)) = &self.status_toast {
+                ui.fonts(|f| {
+                    f.layout_no_wrap(msg.clone(), egui::FontId::proportional(11.0), ACCENT_SKY)
+                        .size()
+                        .x
+                }) + 16.0
+            } else {
+                0.0
+            };
+            let avail_info_w = (bar_rect.width() - right_btns_w - toast_w - 28.0).max(0.0);
 
             if !self.compare_open {
                 if let Some(img) = self.left.image.clone() {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    Self::draw_responsive_file_info(ui, &img, avail_info_w);
+                    Self::draw_responsive_file_info(ui, &img, self.left.frame_index, avail_info_w);
                     ui.spacing_mut().item_spacing.x = 6.0;
                 } else {
                     ui.label(
@@ -929,13 +1189,18 @@ impl PhotexApp {
                 }
             }
 
+            // 切り替え通知（日本語の縦位置を中央に揃える）
             if let Some((msg, _)) = &self.status_toast {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(msg)
-                        .monospace()
-                        .color(ACCENT_SKY)
-                        .size(11.0),
+                ui.add_space(4.0);
+                let font = egui::FontId::proportional(11.0);
+                let w = ui.fonts(|f| f.layout_no_wrap(msg.clone(), font.clone(), ACCENT_SKY).size().x);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w + 4.0, 24.0), Sense::hover());
+                ui.painter().text(
+                    Pos2::new(rect.left() + 2.0, rect.center().y - 1.0),
+                    egui::Align2::LEFT_CENTER,
+                    msg,
+                    font,
+                    ACCENT_SKY,
                 );
             }
 
@@ -965,39 +1230,96 @@ impl PhotexApp {
                     separator_v(ui);
                 }
 
-                let has_left = self.left.image.is_some();
-
+                // 共通（右端）: ショートカット一覧 → セパレータ → ペイン切り替え
                 if icon_btn(ui, Icon::Shortcuts, self.show_shortcuts, "ショートカット一覧")
                     .clicked()
                 {
                     self.show_shortcuts = !self.show_shortcuts;
                 }
+                separator_v(ui);
 
-                if icon_btn_enabled(
-                    ui,
-                    Icon::Crop,
-                    self.crop.active,
-                    has_left,
-                    "トリミング",
-                )
-                .clicked()
-                {
-                    self.crop.active = !self.crop.active;
-                    if self.crop.active {
-                        if let Some(img) = &self.left.image {
-                            self.left.camera.rotation_rad = 0.0;
-                            self.crop.reset_to_image(img.width, img.height);
-                        }
+                if !self.compare_open {
+                    // 1ペイン時（右から）: ペイン切替、セパレータ、トリミング、場所開く、リンク、コピー、開く
+                    if icon_btn(ui, Icon::SplitPane, false, "2ペイン比較を開く").clicked() {
+                        self.compare_open = true;
+                        self.left.camera.fit_pending = true;
+                        self.right.camera.fit_pending = true;
                     }
-                }
-
-                if self.compare_open {
                     separator_v(ui);
+
+                    let has_left = self.left.image.is_some();
+                    let has_left_path =
+                        self.left.image.as_ref().and_then(|i| i.path.as_ref()).is_some();
+
+                    if icon_btn_enabled(
+                        ui,
+                        Icon::Crop,
+                        self.crop.active && self.crop_pane == PaneSide::Left,
+                        has_left,
+                        "トリミング",
+                    )
+                    .clicked()
+                    {
+                        self.toggle_crop_for_pane(PaneSide::Left);
+                    }
+
+                    if icon_btn_enabled(
+                        ui,
+                        Icon::RevealFolder,
+                        false,
+                        has_left_path,
+                        "ファイルの場所を開く",
+                    )
+                    .clicked()
+                    {
+                        self.reveal_in_explorer(PaneSide::Left);
+                    }
+
+                    if icon_btn_enabled(
+                        ui,
+                        Icon::CopyPath,
+                        false,
+                        has_left_path,
+                        "ファイルパスをコピー",
+                    )
+                    .clicked()
+                    {
+                        self.copy_path_to_clipboard(PaneSide::Left);
+                    }
+
+                    if icon_btn_enabled(
+                        ui,
+                        Icon::CopyImage,
+                        false,
+                        has_left,
+                        "画像をコピー (Ctrl+C)",
+                    )
+                    .clicked()
+                    {
+                        self.copy_pane_image(PaneSide::Left);
+                    }
+
+                    if icon_btn(ui, Icon::Open, false, "画像を開く").clicked() {
+                        self.open_file_dialog(ctx, PaneSide::Left);
+                    }
+                } else {
+                    // 2ペイン時（右から）: ペイン切替、入れ替え、同期切替、同期サイズ
                     let ppp = ctx.pixels_per_point();
+
+                    if icon_btn(ui, Icon::SplitPane, true, "2ペイン比較を閉じる").clicked() {
+                        self.compare_open = false;
+                        if self.crop_pane == PaneSide::Right {
+                            self.crop.active = false;
+                        }
+                        self.left.camera.fit_pending = true;
+                    }
 
                     if icon_btn(ui, Icon::Swap, false, "左右の画像を入れ替え").clicked() {
                         std::mem::swap(&mut self.left.image, &mut self.right.image);
                         std::mem::swap(&mut self.left.texture, &mut self.right.texture);
+                        std::mem::swap(&mut self.left.frame_index, &mut self.right.frame_index);
+                        std::mem::swap(&mut self.left.applied_frame, &mut self.right.applied_frame);
+                        std::mem::swap(&mut self.left.gif_playing, &mut self.right.gif_playing);
                         std::mem::swap(&mut self.left.siblings, &mut self.right.siblings);
                         std::mem::swap(&mut self.left.sibling_index, &mut self.right.sibling_index);
                         std::mem::swap(&mut self.left._watcher, &mut self.right._watcher);
@@ -1005,24 +1327,6 @@ impl PhotexApp {
                         self.left.camera.fit_pending = true;
                         self.right.camera.fit_pending = true;
                         self.crop.active = false;
-                    }
-
-                    let basis_icon = match self.sync_basis {
-                        SyncBasis::PixelSize => Icon::SyncPixel,
-                        SyncBasis::WindowSize => Icon::SyncWindow,
-                    };
-                    if icon_btn_enabled(
-                        ui,
-                        basis_icon,
-                        false,
-                        self.sync_enabled,
-                        &format!("{}（クリックで切替）", self.sync_basis.label()),
-                    )
-                    .clicked()
-                    {
-                        self.sync_basis = self.sync_basis.toggle();
-                        Self::sync_camera_from_to(&self.left, &mut self.right, self.sync_basis, ppp);
-                        self.toast(self.sync_basis.label());
                     }
 
                     let sync_icon = if self.sync_enabled {
@@ -1058,56 +1362,22 @@ impl PhotexApp {
                         });
                     }
 
-                    // 2ペイン時：同期設定の左隣に配置
-                    if icon_btn(ui, Icon::SplitPane, self.compare_open, "2ペイン比較を閉じる")
-                        .clicked()
-                    {
-                        self.compare_open = false;
-                        self.left.camera.fit_pending = true;
-                    }
-                } else {
+                    let basis_icon = match self.sync_basis {
+                        SyncBasis::PixelSize => Icon::SyncPixel,
+                        SyncBasis::WindowSize => Icon::SyncWindow,
+                    };
                     if icon_btn_enabled(
                         ui,
-                        Icon::RevealFolder,
+                        basis_icon,
                         false,
-                        has_left,
-                        "ファイルの場所を開く",
+                        self.sync_enabled,
+                        &format!("{}（クリックで切替）", self.sync_basis.label()),
                     )
                     .clicked()
                     {
-                        self.reveal_in_explorer(PaneSide::Left);
-                    }
-
-                    if icon_btn_enabled(ui, Icon::CopyPath, false, has_left, "ファイルパスをコピー")
-                        .clicked()
-                    {
-                        self.copy_path_to_clipboard(PaneSide::Left);
-                    }
-
-                    if icon_btn_enabled(
-                        ui,
-                        Icon::CopyImage,
-                        false,
-                        has_left,
-                        "画像をコピー (Ctrl+C)",
-                    )
-                    .clicked()
-                    {
-                        self.copy_pane_image(PaneSide::Left);
-                    }
-
-                    if icon_btn(ui, Icon::Open, false, "画像を開く").clicked() {
-                        self.open_file_dialog(ctx, PaneSide::Left);
-                    }
-
-                    // 1ペイン時：「開く」の左にセパレータを挟んで配置
-                    separator_v(ui);
-                    if icon_btn(ui, Icon::SplitPane, self.compare_open, "2ペイン比較を開く")
-                        .clicked()
-                    {
-                        self.compare_open = true;
-                        self.left.camera.fit_pending = true;
-                        self.right.camera.fit_pending = true;
+                        self.sync_basis = self.sync_basis.toggle();
+                        Self::sync_camera_from_to(&self.left, &mut self.right, self.sync_basis, ppp);
+                        self.toast(self.sync_basis.label());
                     }
                 }
             });
@@ -1115,7 +1385,7 @@ impl PhotexApp {
     }
 
     fn draw_crop_bar_contents(&mut self, ui: &mut egui::Ui, bar_rect: Rect) {
-        let Some((img_w, img_h)) = self.left.image.as_ref().map(|i| (i.width, i.height)) else {
+        let Some((img_w, img_h)) = self.pane(self.crop_pane).current_dims() else {
             return;
         };
         ui.painter().line_segment(
@@ -1124,7 +1394,15 @@ impl PhotexApp {
         );
 
         ui.horizontal_centered(|ui| {
-            ui.label(egui::RichText::new("CROP").monospace().color(ACCENT_SKY).size(11.0));
+            let label = if self.compare_open {
+                match self.crop_pane {
+                    PaneSide::Left => "CROP [1]",
+                    PaneSide::Right => "CROP [2]",
+                }
+            } else {
+                "CROP"
+            };
+            ui.label(egui::RichText::new(label).monospace().color(ACCENT_SKY).size(11.0));
             separator_v(ui);
 
             let mut x = self.crop.rect.x.round() as u32;
@@ -1166,7 +1444,7 @@ impl PhotexApp {
                     self.crop.active = false;
                 }
                 if icon_btn(ui, Icon::CopyImage, false, "選択範囲をコピー (Ctrl+C)").clicked() {
-                    self.copy_pane_image(PaneSide::Left);
+                    self.copy_pane_image(self.crop_pane);
                 }
                 if icon_btn(ui, Icon::Save, false, "選択範囲を別名で保存").clicked() {
                     self.save_cropped_image();
@@ -1187,10 +1465,7 @@ impl PhotexApp {
             } else {
                 PaneSide::Left
             };
-            let has_siblings = match nav_side {
-                PaneSide::Left => self.left.siblings.len() > 1,
-                PaneSide::Right => self.right.siblings.len() > 1,
-            };
+            let has_siblings = self.pane(nav_side).siblings.len() > 1;
 
             if icon_btn_enabled(ui, Icon::Prev, false, has_siblings, "前の画像 (← / 戻るボタン)")
                 .clicked()
@@ -1216,10 +1491,10 @@ impl PhotexApp {
             .clicked()
             {
                 self.config.sort_mode = self.config.sort_mode.toggle();
-                if let Some(p) = self.left.image.as_ref().map(|i| i.path.clone()) {
+                if let Some(p) = self.left.image.as_ref().and_then(|i| i.path.clone()) {
                     self.left.refresh_siblings(&p, self.config.sort_mode);
                 }
-                if let Some(p) = self.right.image.as_ref().map(|i| i.path.clone()) {
+                if let Some(p) = self.right.image.as_ref().and_then(|i| i.path.clone()) {
                     self.right.refresh_siblings(&p, self.config.sort_mode);
                 }
                 self.toast(format!("並び替え: {}", self.config.sort_mode.label()));
@@ -1227,22 +1502,16 @@ impl PhotexApp {
 
             separator_v(ui);
 
-            if text_toggle_btn(ui, "R", self.channel_mask.r, 26.0, "赤チャンネル（単独でグレースケール表示）")
-                .clicked()
-            {
+            if text_toggle_btn(ui, "R", self.channel_mask.r, 26.0, "赤チャンネル (1)").clicked() {
                 self.channel_mask.r = !self.channel_mask.r;
             }
-            if text_toggle_btn(ui, "G", self.channel_mask.g, 26.0, "緑チャンネル（単独でグレースケール表示）")
-                .clicked()
-            {
+            if text_toggle_btn(ui, "G", self.channel_mask.g, 26.0, "緑チャンネル (2)").clicked() {
                 self.channel_mask.g = !self.channel_mask.g;
             }
-            if text_toggle_btn(ui, "B", self.channel_mask.b, 26.0, "青チャンネル（単独でグレースケール表示）")
-                .clicked()
-            {
+            if text_toggle_btn(ui, "B", self.channel_mask.b, 26.0, "青チャンネル (3)").clicked() {
                 self.channel_mask.b = !self.channel_mask.b;
             }
-            if text_toggle_btn(ui, "A", self.channel_mask.a, 26.0, "アルファチャンネル（単独でグレースケール表示）")
+            if text_toggle_btn(ui, "A", self.channel_mask.a, 26.0, "アルファチャンネル (4)")
                 .clicked()
             {
                 self.channel_mask.a = !self.channel_mask.a;
@@ -1250,21 +1519,38 @@ impl PhotexApp {
 
             separator_v(ui);
 
-            let bg_icon = match self.config.background {
-                crate::config::BackgroundMode::Black => Icon::BgBlack,
-                crate::config::BackgroundMode::White => Icon::BgWhite,
-                crate::config::BackgroundMode::Checker => Icon::BgChecker,
+            // 背景色（黒/白）と市松模様（ON/OFF）を分離
+            let bg_icon = match self.config.background_tone {
+                BackgroundTone::Black => Icon::BgBlack,
+                BackgroundTone::White => Icon::BgWhite,
             };
             if icon_btn(
                 ui,
                 bg_icon,
                 false,
-                &format!("{}（クリックで切替）", self.config.background.label()),
+                &format!("{}（クリックで黒/白切替）", self.config.background_tone.label()),
             )
             .clicked()
             {
-                self.config.background = self.config.background.next();
+                self.config.background_tone = self.config.background_tone.toggle();
             }
+
+            if icon_btn(
+                ui,
+                Icon::BgChecker,
+                self.config.checker_enabled,
+                if self.config.checker_enabled {
+                    "市松模様: ON（クリックでOFF）"
+                } else {
+                    "市松模様: OFF（クリックでON）"
+                },
+            )
+            .clicked()
+            {
+                self.config.checker_enabled = !self.config.checker_enabled;
+            }
+
+            separator_v(ui);
 
             let filter_icon = match self.config.filter_mode {
                 crate::config::FilterMode::Linear => Icon::FilterLinear,
@@ -1282,6 +1568,10 @@ impl PhotexApp {
                 self.toast(format!("補間方式: {}", self.config.filter_mode.label()));
             }
 
+            // 右側コントロール（対象ペイン: effective_bar_target）
+            let target = self.effective_bar_target();
+            let ppp = ctx.pixels_per_point();
+
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let fs_icon = if self.fullscreen {
                     Icon::ExitFullscreen
@@ -1293,9 +1583,9 @@ impl PhotexApp {
                     fs_icon,
                     self.fullscreen,
                     if self.fullscreen {
-                        "フルスクリーン解除 (Esc)"
+                        "フルスクリーン解除 (V / Esc)"
                     } else {
-                        "フルスクリーン"
+                        "フルスクリーン (V)"
                     },
                 )
                 .clicked()
@@ -1306,7 +1596,8 @@ impl PhotexApp {
 
                 separator_v(ui);
 
-                let pct = (self.left.camera.zoom * 100.0).round() as u32;
+                let cur_zoom = self.pane(target).camera.zoom;
+                let pct = (cur_zoom * 100.0).round() as u32;
                 if self.zoom_input_editing {
                     let resp = ui.add_sized(
                         [52.0, 24.0],
@@ -1332,17 +1623,10 @@ impl PhotexApp {
                                 .trim_end_matches('%')
                                 .parse::<f32>()
                             {
-                                self.left.camera.zoom = (v / 100.0).clamp(0.05, 32.0);
-                                self.left.camera.fit_pending = false;
-                                if self.compare_open && self.sync_enabled {
-                                    let ppp = ctx.pixels_per_point();
-                                    Self::sync_camera_from_to(
-                                        &self.left,
-                                        &mut self.right,
-                                        self.sync_basis,
-                                        ppp,
-                                    );
-                                }
+                                let p = self.pane_mut(target);
+                                p.camera.zoom = (v / 100.0).clamp(0.05, 32.0);
+                                p.camera.fit_pending = false;
+                                self.sync_from_side(target, ppp);
                             }
                             self.zoom_input_editing = false;
                         }
@@ -1367,32 +1651,26 @@ impl PhotexApp {
                     }
                 }
 
-                let mut z = self.left.camera.zoom;
-                if sharp_zoom_slider(ui, &mut z, 96.0) {
-                    self.left.camera.zoom = z;
-                    self.left.camera.fit_pending = false;
-                    if self.compare_open && self.sync_enabled {
-                        let ppp = ctx.pixels_per_point();
-                        Self::sync_camera_from_to(&self.left, &mut self.right, self.sync_basis, ppp);
-                    }
+                let mut z = cur_zoom;
+                if sharp_zoom_slider(ui, &mut z, 102.0) {
+                    let p = self.pane_mut(target);
+                    p.camera.zoom = z;
+                    p.camera.fit_pending = false;
+                    self.sync_from_side(target, ppp);
                 }
 
-                let has_img = self.left.image.is_some();
-                // 1:1ボタンはハイライトなし
+                let has_img = self.pane(target).image.is_some();
                 if icon_btn_enabled(
                     ui,
                     Icon::Zoom100,
                     false,
                     has_img,
-                    "100% で表示 (X / 中クリック)",
+                    "100% で表示 (R / 中クリック)",
                 )
                 .clicked()
                 {
-                    self.left.camera.set_100_percent();
-                    if self.compare_open && self.sync_enabled {
-                        let ppp = ctx.pixels_per_point();
-                        Self::sync_camera_from_to(&self.left, &mut self.right, self.sync_basis, ppp);
-                    }
+                    self.pane_mut(target).camera.set_100_percent();
+                    self.sync_from_side(target, ppp);
                 }
 
                 if icon_btn_enabled(
@@ -1404,19 +1682,10 @@ impl PhotexApp {
                 )
                 .clicked()
                 {
-                    if let Some(img) = &self.left.image {
-                        let ppp = ctx.pixels_per_point();
-                        self.left
-                            .camera
-                            .fit(self.left.last_viewport, img.width, img.height, ppp);
-                        if self.compare_open && self.sync_enabled {
-                            Self::sync_camera_from_to(
-                                &self.left,
-                                &mut self.right,
-                                self.sync_basis,
-                                ppp,
-                            );
-                        }
+                    if let Some((w, h)) = self.pane(target).current_dims() {
+                        let vp = self.pane(target).last_viewport;
+                        self.pane_mut(target).camera.fit(vp, w, h, ppp);
+                        self.sync_from_side(target, ppp);
                     }
                 }
 
@@ -1427,45 +1696,39 @@ impl PhotexApp {
                 let shift = ui.input(|i| i.modifiers.shift);
                 let primary_down = ui.input(|i| i.pointer.primary_down());
                 let rot_speed = 110.0_f32.to_radians();
-                let has_rot = self.left.camera.rotation_rad.abs() > 0.001
-                    || (self.compare_open && self.right.camera.rotation_rad.abs() > 0.001);
+                let crop_blocks_rot = self.crop.active && self.crop_pane == target;
+                let has_rot = self.pane(target).camera.rotation_rad.abs() > 0.001;
 
                 if icon_btn_enabled(
                     ui,
                     Icon::RotateReset,
                     false,
-                    has_img && has_rot && !self.crop.active,
-                    "回転をリセット (V)",
+                    has_img && has_rot && !crop_blocks_rot,
+                    "回転をリセット (X)",
                 )
                 .clicked()
                 {
-                    self.left.camera.rotation_rad = 0.0;
-                    if self.compare_open && self.sync_enabled {
-                        self.right.camera.rotation_rad = 0.0;
-                    }
+                    self.pane_mut(target).camera.rotation_rad = 0.0;
+                    self.sync_from_side(target, ppp);
                 }
 
                 let cw_resp = icon_btn_holdable(
                     ui,
                     Icon::RotateCw,
                     false,
-                    has_img && !self.crop.active,
+                    has_img && !crop_blocks_rot,
                     "右に回転（長押し: なめらか / Shift+クリック: 90° / C）",
                 );
                 if shift && cw_resp.clicked() {
-                    self.left.camera.rotation_rad += std::f32::consts::FRAC_PI_2;
-                    if self.compare_open && self.sync_enabled {
-                        self.right.camera.rotation_rad = self.left.camera.rotation_rad;
-                    }
+                    self.pane_mut(target).camera.rotation_rad += std::f32::consts::FRAC_PI_2;
+                    self.sync_from_side(target, ppp);
                 } else if !shift
                     && primary_down
                     && (cw_resp.is_pointer_button_down_on()
                         || cw_resp.dragged_by(egui::PointerButton::Primary))
                 {
-                    self.left.camera.rotation_rad += rot_speed * dt;
-                    if self.compare_open && self.sync_enabled {
-                        self.right.camera.rotation_rad = self.left.camera.rotation_rad;
-                    }
+                    self.pane_mut(target).camera.rotation_rad += rot_speed * dt;
+                    self.sync_from_side(target, ppp);
                     ctx.request_repaint();
                 }
 
@@ -1473,26 +1736,131 @@ impl PhotexApp {
                     ui,
                     Icon::RotateCcw,
                     false,
-                    has_img && !self.crop.active,
+                    has_img && !crop_blocks_rot,
                     "左に回転（長押し: なめらか / Shift+クリック: 90° / Z）",
                 );
                 if shift && ccw_resp.clicked() {
-                    self.left.camera.rotation_rad -= std::f32::consts::FRAC_PI_2;
-                    if self.compare_open && self.sync_enabled {
-                        self.right.camera.rotation_rad = self.left.camera.rotation_rad;
-                    }
+                    self.pane_mut(target).camera.rotation_rad -= std::f32::consts::FRAC_PI_2;
+                    self.sync_from_side(target, ppp);
                 } else if !shift
                     && primary_down
                     && (ccw_resp.is_pointer_button_down_on()
                         || ccw_resp.dragged_by(egui::PointerButton::Primary))
                 {
-                    self.left.camera.rotation_rad -= rot_speed * dt;
-                    if self.compare_open && self.sync_enabled {
-                        self.right.camera.rotation_rad = self.left.camera.rotation_rad;
-                    }
+                    self.pane_mut(target).camera.rotation_rad -= rot_speed * dt;
+                    self.sync_from_side(target, ppp);
                     ctx.request_repaint();
                 }
+
+                // 回転の左にセパレータを挟んで操作対象ペイン切替ボタン
+                separator_v(ui);
+                let target_enabled = self.compare_open && !self.sync_enabled;
+                let target_icon = match target {
+                    PaneSide::Left => Icon::TargetLeft,
+                    PaneSide::Right => Icon::TargetRight,
+                };
+                let target_tip = if !target_enabled {
+                    "操作対象ペイン切替（2ペイン・同期OFF時に有効）"
+                } else if target == PaneSide::Left {
+                    "操作対象: ペイン1（クリックでペイン2へ切替）"
+                } else {
+                    "操作対象: ペイン2（クリックでペイン1へ切替）"
+                };
+                if icon_btn_enabled(ui, target_icon, false, target_enabled, target_tip).clicked() {
+                    self.bar_target_pane = self.bar_target_pane.toggle();
+                }
             });
+        });
+    }
+
+    fn ui_pane_media_bar(&mut self, ui: &mut egui::Ui, bar_rect: Rect, side: PaneSide) {
+        ui.painter().rect_filled(bar_rect, Rounding::ZERO, PANEL2);
+        ui.painter().line_segment(
+            [bar_rect.left_top(), bar_rect.right_top()],
+            Stroke::new(1.0_f32, LINE),
+        );
+
+        let Some((kind, count, cur_idx, playing, sub_info)) = self.pane(side).image.as_ref().map(|img| {
+            let pane = self.pane(side);
+            let f = img.frame(pane.frame_index);
+            (
+                img.kind,
+                img.frame_count(),
+                pane.frame_index,
+                pane.gif_playing,
+                f.sub_info.clone(),
+            )
+        }) else {
+            return;
+        };
+
+        if !matches!(kind, MediaKind::AnimatedGif | MediaKind::Ico) {
+            return;
+        }
+
+        let mut bar_ui = ui.new_child(
+            egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(8.0, 3.0))),
+        );
+        bar_ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            if kind == MediaKind::AnimatedGif {
+                let play_icon = if playing { Icon::Pause } else { Icon::Play };
+                if small_icon_btn(
+                    ui,
+                    play_icon,
+                    true,
+                    if playing { "一時停止" } else { "再生" },
+                )
+                .clicked()
+                {
+                    let p = self.pane_mut(side);
+                    p.gif_playing = !p.gif_playing;
+                    p.gif_last_tick = Instant::now();
+                }
+            }
+
+            if small_icon_btn(ui, Icon::Prev, count > 1, "前へ").clicked() {
+                let p = self.pane_mut(side);
+                p.gif_playing = false;
+                p.frame_index = if p.frame_index == 0 {
+                    count.saturating_sub(1)
+                } else {
+                    p.frame_index - 1
+                };
+            }
+
+            let mut idx = cur_idx;
+            let slider_w = (bar_rect.width() - if kind == MediaKind::Ico { 270.0 } else { 180.0 })
+                .clamp(70.0, 220.0);
+            if sharp_index_slider(ui, &mut idx, count, slider_w) {
+                let p = self.pane_mut(side);
+                p.gif_playing = false;
+                p.frame_index = idx;
+            }
+
+            if small_icon_btn(ui, Icon::Next, count > 1, "次へ").clicked() {
+                let p = self.pane_mut(side);
+                p.gif_playing = false;
+                p.frame_index = (p.frame_index + 1) % count.max(1);
+            }
+
+            ui.label(
+                egui::RichText::new(format!("{}/{}", cur_idx + 1, count))
+                    .monospace()
+                    .color(TEXT)
+                    .size(11.0),
+            );
+
+            if let Some(info) = sub_info {
+                separator_v(ui);
+                ui.label(
+                    egui::RichText::new(info)
+                        .monospace()
+                        .color(INFO_TEXT)
+                        .size(11.0),
+                );
+            }
         });
     }
 
@@ -1510,7 +1878,7 @@ impl PhotexApp {
                 self.draw_top_bar_contents(ui, ctx, bar_rect);
             });
 
-        if self.crop.active && self.left.image.is_some() {
+        if self.crop.active && self.pane(self.crop_pane).image.is_some() {
             egui::TopBottomPanel::top("crop_bar")
                 .exact_height(34.0)
                 .show_separator_line(false)
@@ -1555,7 +1923,7 @@ impl PhotexApp {
                     self.draw_top_bar_contents(&mut child, ctx, top_rect);
                 });
 
-            if self.crop.active && self.left.image.is_some() {
+            if self.crop.active && self.pane(self.crop_pane).image.is_some() {
                 let crop_rect = Rect::from_min_size(
                     Pos2::new(screen.left(), screen.top() + 38.0),
                     Vec2::new(screen.width(), 34.0),
@@ -1591,6 +1959,7 @@ impl PhotexApp {
         }
     }
 
+    /// 2ペイン時ヘッダー：1ペイン表示時と同じボタン順（右から：トリミング、場所開く、リンク、コピー、開く、セパレータ、次へ、前へ）
     fn ui_pane_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, header_rect: Rect, side: PaneSide) {
         ui.painter().rect_filled(header_rect, Rounding::ZERO, PANEL);
         ui.painter().line_segment(
@@ -1598,48 +1967,57 @@ impl PhotexApp {
             Stroke::new(1.0_f32, LINE),
         );
 
-        let (img_opt, has_siblings) = {
-            let pane = match side {
-                PaneSide::Left => &self.left,
-                PaneSide::Right => &self.right,
-            };
-            (pane.image.clone(), pane.siblings.len() > 1)
+        let (img_opt, frame_idx, has_siblings) = {
+            let pane = self.pane(side);
+            (pane.image.clone(), pane.frame_index, pane.siblings.len() > 1)
         };
         let has_img = img_opt.is_some();
+        let has_path = img_opt.as_ref().and_then(|i| i.path.as_ref()).is_some();
 
         let mut header_ui = ui.new_child(
             egui::UiBuilder::new().max_rect(header_rect.shrink2(Vec2::new(8.0, 3.0))),
         );
         header_ui.horizontal_centered(|ui| {
-            let avail_info_w = (header_rect.width() - 210.0).max(0.0);
+            let avail_info_w = (header_rect.width() - 245.0).max(0.0);
             if let Some(img) = img_opt {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                Self::draw_responsive_file_info(ui, &img, avail_info_w);
+                Self::draw_responsive_file_info(ui, &img, frame_idx, avail_info_w);
                 ui.spacing_mut().item_spacing.x = 6.0;
             } else {
                 let label = match side {
-                    PaneSide::Left => "左ペイン（未選択）",
-                    PaneSide::Right => "右ペイン（未選択）",
+                    PaneSide::Left => "ペイン1（未選択）",
+                    PaneSide::Right => "ペイン2（未選択）",
                 };
                 ui.label(egui::RichText::new(label).color(SUB).size(11.0));
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_btn(ui, Icon::Open, false, "このペインに画像を開く").clicked() {
-                    self.open_file_dialog(ctx, side);
+                if icon_btn_enabled(
+                    ui,
+                    Icon::Crop,
+                    self.crop.active && self.crop_pane == side,
+                    has_img,
+                    "トリミング",
+                )
+                .clicked()
+                {
+                    self.toggle_crop_for_pane(side);
                 }
-                if icon_btn_enabled(ui, Icon::RevealFolder, false, has_img, "ファイルの場所を開く")
+                if icon_btn_enabled(ui, Icon::RevealFolder, false, has_path, "ファイルの場所を開く")
                     .clicked()
                 {
                     self.reveal_in_explorer(side);
                 }
-                if icon_btn_enabled(ui, Icon::CopyPath, false, has_img, "ファイルパスをコピー")
+                if icon_btn_enabled(ui, Icon::CopyPath, false, has_path, "ファイルパスをコピー")
                     .clicked()
                 {
                     self.copy_path_to_clipboard(side);
                 }
                 if icon_btn_enabled(ui, Icon::CopyImage, false, has_img, "画像をコピー").clicked() {
                     self.copy_pane_image(side);
+                }
+                if icon_btn(ui, Icon::Open, false, "このペインに画像を開く").clicked() {
+                    self.open_file_dialog(ctx, side);
                 }
                 separator_v(ui);
                 if icon_btn_enabled(ui, Icon::Next, false, has_siblings, "次の画像").clicked() {
@@ -1661,7 +2039,7 @@ impl PhotexApp {
 
         let center = rect.center();
         let label = match side {
-            PaneSide::Right => "比較する画像をここにドラッグ＆ドロップ",
+            PaneSide::Right => "比較する画像をドラッグ＆ドロップ",
             PaneSide::Left => "画像をドラッグ＆ドロップ、またはボタンから選択",
         };
         p.text(
@@ -1701,7 +2079,7 @@ impl PhotexApp {
                     Color32::from_rgba_unmultiplied(0, 0, 0, 155),
                 );
 
-                let box_size = Vec2::new(470.0, 360.0);
+                let box_size = Vec2::new(470.0, 410.0);
                 let box_rect = Rect::from_center_size(screen.center(), box_size);
 
                 if bg_resp.clicked() {
@@ -1748,18 +2126,21 @@ impl PhotexApp {
                         ("ホイール / Q・E", "カーソル位置を中心にズーム"),
                         ("左・中ドラッグ / WASD", "画像の移動（中ドラッグはトリミング中も有効）"),
                         ("ダブルクリック / F", "ウィンドウに合わせて表示"),
-                        ("中クリック / X", "100% で表示"),
+                        ("中クリック / R", "100% で表示"),
                         ("Z / C", "左 / 右になめらかに回転"),
                         ("Shift + Z / C", "左 / 右に90°回転"),
-                        ("V", "回転をリセット (0°)"),
+                        ("X", "回転をリセット (0°)"),
+                        ("1 / 2 / 3 / 4", "R / G / B / A チャンネルの切り替え"),
+                        ("V", "フルスクリーン切り替え"),
                         ("戻る・進むボタン / ← →", "フォルダ内の前・次の画像へ切替"),
                         ("Ctrl + C", "画像をコピー（トリミング中は選択範囲）"),
+                        ("Ctrl + V", "クリップボードの画像またはパスを開く"),
                         ("右クリック", "コンテキストメニューを開く"),
                         ("Esc", "トリミング解除 / フルスクリーン解除"),
                     ];
                     egui::Grid::new("shortcuts_custom_grid")
                         .num_columns(2)
-                        .spacing([20.0, 7.0])
+                        .spacing([20.0, 6.0])
                         .show(ui, |ui| {
                             for (k, desc) in rows {
                                 ui.label(egui::RichText::new(k).monospace().color(TEXT).size(11.0));
@@ -1784,7 +2165,8 @@ impl eframe::App for PhotexApp {
             self.ui_bars_normal(ctx);
         }
 
-        let checker_id = self.checker_tex.id();
+        let checker_dark = self.checker_dark_tex.id();
+        let checker_light = self.checker_light_tex.id();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG))
@@ -1794,25 +2176,51 @@ impl eframe::App for PhotexApp {
                 let ppp = ctx.pixels_per_point();
 
                 if !self.compare_open {
-                    self.left.last_viewport = total_rect;
-                    if let (Some(img), Some(tex)) = (&self.left.image, &self.left.texture) {
+                    let show_media = !self.fullscreen
+                        && self.left.image.as_ref().map(|i| i.has_media_bar()).unwrap_or(false);
+                    let media_h = if show_media { 30.0 } else { 0.0 };
+                    let view_rect = Rect::from_min_max(
+                        total_rect.min,
+                        Pos2::new(total_rect.right(), total_rect.bottom() - media_h),
+                    );
+                    self.left.last_viewport = view_rect;
+
+                    if let (Some((w, h)), Some(tex_id)) = (
+                        self.left.current_dims(),
+                        self.left.texture.as_ref().map(|t| t.id()),
+                    ) {
+                        let crop_opt = if self.crop_pane == PaneSide::Left {
+                            Some(&mut self.crop)
+                        } else {
+                            None
+                        };
                         let res = render_image_viewport(
                             ui,
-                            total_rect,
-                            tex.id(),
-                            checker_id,
-                            img.width,
-                            img.height,
-                            self.config.background,
+                            view_rect,
+                            tex_id,
+                            checker_dark,
+                            checker_light,
+                            w,
+                            h,
+                            self.config.background_tone,
+                            self.config.checker_enabled,
                             &mut self.left.camera,
-                            Some(&mut self.crop),
+                            crop_opt,
                             allow_kb,
                         );
                         res.response.context_menu(|ui| {
                             self.ui_viewport_context_menu(ui, ctx, PaneSide::Left);
                         });
                     } else {
-                        self.ui_empty_dropzone(ui, total_rect, PaneSide::Left);
+                        self.ui_empty_dropzone(ui, view_rect, PaneSide::Left);
+                    }
+
+                    if show_media {
+                        let bar_rect = Rect::from_min_max(
+                            Pos2::new(total_rect.left(), total_rect.bottom() - media_h),
+                            total_rect.max,
+                        );
+                        self.ui_pane_media_bar(ui, bar_rect, PaneSide::Left);
                     }
                 } else {
                     let half_w = (total_rect.width() * 0.5).floor();
@@ -1834,13 +2242,18 @@ impl eframe::App for PhotexApp {
                     );
 
                     let header_h = if self.fullscreen { 0.0 } else { 32.0 };
+                    let any_media = !self.fullscreen
+                        && (self.left.image.as_ref().map(|i| i.has_media_bar()).unwrap_or(false)
+                            || self.right.image.as_ref().map(|i| i.has_media_bar()).unwrap_or(false));
+                    let media_h = if any_media { 30.0 } else { 0.0 };
+
                     let left_view = Rect::from_min_max(
                         Pos2::new(left_full.left(), left_full.top() + header_h),
-                        left_full.max,
+                        Pos2::new(left_full.right(), left_full.bottom() - media_h),
                     );
                     let right_view = Rect::from_min_max(
                         Pos2::new(right_full.left(), right_full.top() + header_h),
-                        right_full.max,
+                        Pos2::new(right_full.right(), right_full.bottom() - media_h),
                     );
 
                     if !self.fullscreen {
@@ -1857,9 +2270,8 @@ impl eframe::App for PhotexApp {
                     self.left.last_viewport = left_view;
                     self.right.last_viewport = right_view;
 
-                    let hover_pos = ctx.input(|i| i.pointer.hover_pos());
-                    let on_right = hover_pos.map(|p| right_view.contains(p)).unwrap_or(false);
-                    if let Some(pos) = hover_pos {
+                    // 最後にカーソルが入ったペインを記憶（ペイン外に出ても保持）
+                    if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
                         if left_view.contains(pos) {
                             self.active_pane = PaneSide::Left;
                         } else if right_view.contains(pos) {
@@ -1867,22 +2279,32 @@ impl eframe::App for PhotexApp {
                         }
                     }
 
-                    let kb_left = allow_kb && !on_right;
-                    let kb_right = allow_kb && on_right;
+                    let kb_left = allow_kb && self.active_pane == PaneSide::Left;
+                    let kb_right = allow_kb && self.active_pane == PaneSide::Right;
 
                     let mut left_changed = false;
                     let mut left_resp = None;
-                    if let (Some(img), Some(tex)) = (&self.left.image, &self.left.texture) {
+                    if let (Some((w, h)), Some(tex_id)) = (
+                        self.left.current_dims(),
+                        self.left.texture.as_ref().map(|t| t.id()),
+                    ) {
+                        let crop_opt = if self.crop_pane == PaneSide::Left {
+                            Some(&mut self.crop)
+                        } else {
+                            None
+                        };
                         let res = render_image_viewport(
                             ui,
                             left_view,
-                            tex.id(),
-                            checker_id,
-                            img.width,
-                            img.height,
-                            self.config.background,
+                            tex_id,
+                            checker_dark,
+                            checker_light,
+                            w,
+                            h,
+                            self.config.background_tone,
+                            self.config.checker_enabled,
                             &mut self.left.camera,
-                            Some(&mut self.crop),
+                            crop_opt,
                             kb_left,
                         );
                         left_changed = res.camera_changed;
@@ -1902,17 +2324,27 @@ impl eframe::App for PhotexApp {
 
                     let mut right_changed = false;
                     let mut right_resp = None;
-                    if let (Some(img), Some(tex)) = (&self.right.image, &self.right.texture) {
+                    if let (Some((w, h)), Some(tex_id)) = (
+                        self.right.current_dims(),
+                        self.right.texture.as_ref().map(|t| t.id()),
+                    ) {
+                        let crop_opt = if self.crop_pane == PaneSide::Right {
+                            Some(&mut self.crop)
+                        } else {
+                            None
+                        };
                         let res = render_image_viewport(
                             ui,
                             right_view,
-                            tex.id(),
-                            checker_id,
-                            img.width,
-                            img.height,
-                            self.config.background,
+                            tex_id,
+                            checker_dark,
+                            checker_light,
+                            w,
+                            h,
+                            self.config.background_tone,
+                            self.config.checker_enabled,
                             &mut self.right.camera,
-                            None,
+                            crop_opt,
                             kb_right,
                         );
                         right_changed = res.camera_changed;
@@ -1928,6 +2360,20 @@ impl eframe::App for PhotexApp {
 
                     if right_changed && self.sync_enabled {
                         Self::sync_camera_from_to(&self.right, &mut self.left, self.sync_basis, ppp);
+                    }
+
+                    // どちらかがGIF/ICOなら両ペインにバーを表示（フィットずれ防止）
+                    if any_media {
+                        let left_bar = Rect::from_min_max(
+                            Pos2::new(left_full.left(), left_full.bottom() - media_h),
+                            left_full.max,
+                        );
+                        let right_bar = Rect::from_min_max(
+                            Pos2::new(right_full.left(), right_full.bottom() - media_h),
+                            right_full.max,
+                        );
+                        self.ui_pane_media_bar(ui, left_bar, PaneSide::Left);
+                        self.ui_pane_media_bar(ui, right_bar, PaneSide::Right);
                     }
                 }
 

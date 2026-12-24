@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 eframe = { version = "0.29", features = ["glow"] }
 image = { version = "0.25", default-features = false, features = [
-    "png", "jpeg", "webp", "bmp", "gif", "tga", "exr", "tiff", "hdr"
+    "png", "jpeg", "webp", "bmp", "gif", "tga", "exr", "tiff", "hdr", "ico"
 ] }
 image_dds = "0.7"
 arboard = "3.4"
